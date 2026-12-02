@@ -10,6 +10,7 @@ use crossterm::event::{
     MouseEventKind,
 };
 use futures_util::StreamExt;
+use image::RgbaImage;
 use num_traits::ToPrimitive;
 use reqwest::Method;
 use serde_json::json;
@@ -31,6 +32,7 @@ use crate::{
     render::{Rasterizer, RenderedPage, WordRange, anchor},
     runtime::Config,
     search::{self, Search},
+    shelf::Painter,
     toc::{self, Toc},
     typeset::{self, Fonts, Images, Item, Page},
 };
@@ -411,6 +413,16 @@ impl Reader {
             })
             .collect();
         let tint = image.tinted(&saved, self.selection.or(self.search_highlight));
+        let (width, height) = image.size();
+        if let Some(search) = self.search.as_mut().filter(|search| search.has_popup()) {
+            let canvas = tint
+                .or_else(|| RgbaImage::from_raw(width, height, image.rgba().to_vec()))
+                .ok_or("Invalid page image dimensions")?;
+            let mut painter = Painter::over(canvas, &self.fonts, &self.covers);
+            search.paint(&mut painter, self.screen, &self.pages);
+            let composite = painter.finish();
+            return Ok(terminal.page(self.screen, composite.as_raw(), (width, height), lines)?);
+        }
         let pixels = tint
             .as_ref()
             .map_or_else(|| image.rgba(), |canvas| canvas.as_raw().as_slice());
@@ -533,6 +545,7 @@ impl Reader {
             return Change::None;
         }
         self.index = index;
+        self.search_highlight = None;
         if let Some(page) = self.pages.get(index) {
             self.position = page_position(page);
         }
@@ -612,6 +625,7 @@ impl Reader {
                 sync.session = session;
                 if self.index != index {
                     self.index = index;
+                    self.search_highlight = None;
                     self.selection = None;
                     self.rendered = None;
                     return Change::Paint;
@@ -661,6 +675,7 @@ impl Reader {
         self.selection = None;
         self.press = None;
         self.position = position;
+        self.search_highlight = None;
         let index = page_for(&self.pages, position);
         if self.index != index {
             self.index = index;
@@ -670,46 +685,38 @@ impl Reader {
     }
 
     fn first_match(&mut self) -> Change {
-        let range = self
-            .search
-            .as_mut()
-            .and_then(|search| search.first(self.position));
-        self.show_match(range)
-    }
-
-    fn show_match(&mut self, range: Option<WordRange>) -> Change {
-        if let Some((start, _)) = range {
-            self.search_highlight = range;
-            self.jump(start)
-        } else {
-            Change::Footer
+        if let Some(search) = self.search.as_mut() {
+            search.first(self.position);
         }
+        Change::Paint
     }
 
     fn search_input(&mut self, action: search::Input) -> Change {
+        let Some(search) = self.search.as_mut() else {
+            return Change::None;
+        };
         match action {
             search::Input::None => Change::None,
             search::Input::Close => {
                 self.search = None;
-                if self.search_highlight.take().is_some() {
-                    Change::Paint
-                } else {
-                    Change::Footer
-                }
+                Change::Paint
             }
             search::Input::Edit => {
-                if let Some(search) = self.search.as_mut() {
-                    search.edit(&self.book, self.sync.as_ref().map(|sync| &sync.client));
-                }
-                if self.search_highlight.take().is_some() {
-                    Change::Paint
-                } else {
-                    Change::Footer
-                }
+                search.edit(&self.book, self.sync.as_ref().map(|sync| &sync.client));
+                Change::Paint
             }
             search::Input::Step(forward) => {
-                let range = self.search.as_mut().and_then(|search| search.step(forward));
-                self.show_match(range)
+                search.step(forward);
+                Change::Paint
+            }
+            search::Input::Jump(index) => {
+                let Some(range) = search.range(index) else {
+                    return Change::None;
+                };
+                self.search = None;
+                let change = self.jump(range.0);
+                self.search_highlight = Some(range);
+                change
             }
         }
     }
@@ -752,7 +759,7 @@ impl Reader {
             }
             self.screen = screen;
             self.reflow();
-            return Ok(if self.toc.is_some() {
+            return Ok(if self.toc.is_some() || self.search.is_some() {
                 Change::Paint
             } else {
                 Change::Page
@@ -766,7 +773,7 @@ impl Reader {
             return Ok(Change::Quit);
         }
         if let Some(search) = self.search.as_mut() {
-            let action = search.input(&event);
+            let action = search.input(&event, self.screen);
             return Ok(self.search_input(action));
         }
         if let Some(toc) = self.toc.as_ref() {
@@ -804,11 +811,7 @@ impl Reader {
             KeyCode::Char('/') => {
                 self.search = Some(Search::default());
                 self.press = None;
-                if self.selection.take().is_some() {
-                    Change::Page
-                } else {
-                    Change::Footer
-                }
+                Change::Footer
             }
             KeyCode::Left | KeyCode::Up | KeyCode::PageUp => self.turn(false),
             KeyCode::Right | KeyCode::Down | KeyCode::PageDown | KeyCode::Char(' ') => {

@@ -13,7 +13,7 @@ use crate::{
     covers::Covers,
     footer::{self, Shortcuts},
     kitty::{Screen, Terminal},
-    shelf::{Focus, Frame, Hit, Layout, Shelf},
+    shelf::{Focus, Frame, Layout, Shelf, quantity},
     typeset::Fonts,
 };
 
@@ -519,14 +519,12 @@ impl Home {
                             );
                         }
                     }
-                    MouseEventKind::Up(MouseButton::Left) => match frame.hit(point) {
-                        Some(Hit::Search) => self.editing = true,
-                        Some(Hit::Item(focus)) => {
+                    MouseEventKind::Up(MouseButton::Left) => {
+                        if let Some(focus) = frame.hit(point) {
                             self.focus = Some(focus);
                             return Ok(self.destination());
                         }
-                        None => {}
-                    },
+                    }
                     MouseEventKind::Down(_)
                     | MouseEventKind::Up(MouseButton::Right | MouseButton::Middle)
                     | MouseEventKind::Drag(_)
@@ -566,23 +564,29 @@ impl Home {
             book_start: self.book_start,
             focus: self.focus,
             query: &self.query,
-            editing: self.editing,
         })
     }
 
     fn shortcuts(&self, view: View) -> Shortcuts {
         let mut bar = Shortcuts::default();
         if self.editing {
-            bar.add("[type] Filter", &[KeyCode::Char('/')]);
+            bar.add("[enter] Open", &[KeyCode::Enter]);
         }
         bar.add(
             "[↑↓←→] Move",
             &[KeyCode::Up, KeyCode::Down, KeyCode::Left, KeyCode::Right],
         );
-        bar.add("[enter] Open", &[KeyCode::Enter]);
         if self.editing {
-            bar.add("[esc] Clear", &[KeyCode::Esc]);
+            bar.add(
+                if self.query.is_empty() {
+                    "[esc] Close"
+                } else {
+                    "[esc] Clear"
+                },
+                &[KeyCode::Esc],
+            );
         } else {
+            bar.add("[enter] Open", &[KeyCode::Enter]);
             bar.add("[/] Search", &[KeyCode::Char('/')]);
             bar.add("[x] Remove", &[KeyCode::Char('x')]);
             bar.add("[r] Refresh", &[KeyCode::Char('r')]);
@@ -603,15 +607,33 @@ impl Home {
         if let Event::Mouse(mouse) = event
             && let Some(code) = self.shortcuts(view).hit(view.screen, mouse)
         {
-            let key = if self.editing && code == KeyCode::Char('/') {
-                KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL)
-            } else {
-                KeyEvent::new(code, KeyModifiers::NONE)
-            };
-            Event::Key(key)
+            Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
         } else {
             event
         }
+    }
+
+    fn status(&self, screen: Screen) -> String {
+        let sessions = self.filtered_sessions.len();
+        let books = self.filtered_books.len();
+        let session_count = quantity(sessions, "session");
+        let book_count = quantity(books, "book");
+        let counts = format!("{session_count} · {book_count}");
+        if self.editing {
+            let matches = match (sessions, books) {
+                (0, 0) => "No matches",
+                (0, _) => &book_count,
+                (_, 0) => &session_count,
+                (_, _) => &counts,
+            };
+            return footer::status(screen, &format!("/ {}█", self.query), matches, true);
+        }
+        let title = if self.notice.is_empty() {
+            "Starlex"
+        } else {
+            self.notice.trim()
+        };
+        footer::status(screen, title, &counts, false)
     }
 
     fn draw(
@@ -627,17 +649,7 @@ impl Home {
             covers.prioritize(client, &shelf.cover_ids(view.layout));
             shelf.paint(view.layout, fonts, covers)
         });
-        let title = if self.notice.is_empty() {
-            "Starlex"
-        } else {
-            self.notice.trim()
-        };
-        let counts = format!(
-            "{} sessions · {} books",
-            self.filtered_sessions.len(),
-            self.filtered_books.len()
-        );
-        let status = footer::status(view.screen, title, &counts, false);
+        let status = self.status(view.screen);
         let bar = self.shortcuts(view);
         terminal.page(
             view.screen,

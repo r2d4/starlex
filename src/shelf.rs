@@ -20,7 +20,6 @@ pub(crate) const INK: Rgba<u8> = Rgba([31, 28, 24, 255]);
 pub(crate) const MUTED: Rgba<u8> = Rgba([117, 106, 91, 255]);
 pub(crate) const ACCENT: Rgba<u8> = Rgba([140, 62, 36, 255]);
 const TRACK: Rgba<u8> = Rgba([229, 221, 208, 255]);
-const SEARCH: Rgba<u8> = Rgba([244, 239, 229, 255]);
 const GOLD: Rgba<u8> = Rgba([231, 207, 160, 255]);
 const MAX_COVER: u32 = 168;
 const GRID_HEADING: u32 = 46;
@@ -34,15 +33,9 @@ pub(crate) enum Focus {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum Hit {
-    Search,
-    Item(Focus),
-}
-
-#[derive(Clone, Copy)]
 struct HitRect {
     rect: Rect,
-    target: Hit,
+    target: Focus,
 }
 
 #[derive(Clone, Copy)]
@@ -58,7 +51,7 @@ impl Rect {
         Self { x, y, w, h }
     }
 
-    const fn inset(self, amount: u32) -> Self {
+    pub(crate) const fn inset(self, amount: u32) -> Self {
         Self::new(
             self.x.saturating_add(amount),
             self.y.saturating_add(amount),
@@ -88,7 +81,7 @@ struct Bounds {
     geometry: Geometry,
     margin: u32,
     gap: u32,
-    search: Rect,
+    stacked: bool,
     session_y: u32,
     card_height: u32,
     grid_label: u32,
@@ -109,21 +102,7 @@ impl Layout {
         let gap = margin.clamp(16, 36);
         let width = geometry.width.saturating_sub(margin.saturating_mul(2));
         let stacked = width < 760;
-        let search_width = if stacked {
-            width
-        } else {
-            width.checked_div(2).unwrap_or_default().min(540)
-        };
-        let search = Rect::new(
-            geometry
-                .width
-                .saturating_sub(margin)
-                .saturating_sub(search_width),
-            if stacked { 114 } else { 42 },
-            search_width,
-            62,
-        );
-        let header = if stacked { 194_u32 } else { 138_u32 };
+        let header = if stacked { 114_u32 } else { 86_u32 };
         let session_y = header.saturating_add(42);
         let shelf_gap = if geometry.height < 800 { 22 } else { 34 };
         let card_height = geometry
@@ -168,7 +147,7 @@ impl Layout {
                 geometry,
                 margin,
                 gap,
-                search,
+                stacked,
                 session_y,
                 card_height,
                 grid_label,
@@ -262,7 +241,7 @@ pub(crate) struct Frame {
 }
 
 impl Frame {
-    pub(crate) fn hit(&self, point: (f32, f32)) -> Option<Hit> {
+    pub(crate) fn hit(&self, point: (f32, f32)) -> Option<Focus> {
         if !Rect::new(0, 0, self.canvas.width(), self.canvas.height()).contains(point) {
             return None;
         }
@@ -272,7 +251,7 @@ impl Frame {
             .map(|hit| hit.target)
     }
 
-    fn register(&mut self, rect: Rect, target: Hit) {
+    fn register(&mut self, rect: Rect, target: Focus) {
         self.hits.push(HitRect { rect, target });
     }
 }
@@ -284,7 +263,6 @@ pub(crate) struct Shelf<'a> {
     pub(crate) book_start: usize,
     pub(crate) focus: Option<Focus>,
     pub(crate) query: &'a str,
-    pub(crate) editing: bool,
 }
 
 pub(crate) struct Painter<'a> {
@@ -325,11 +303,19 @@ impl Shelf<'_> {
 
 impl<'a> Painter<'a> {
     pub(crate) fn new(geometry: Geometry, fonts: &'a Fonts, covers: &'a Covers) -> Self {
+        Self::over(
+            RgbaImage::from_pixel(geometry.width, geometry.height, PAPER),
+            fonts,
+            covers,
+        )
+    }
+
+    pub(crate) const fn over(canvas: RgbaImage, fonts: &'a Fonts, covers: &'a Covers) -> Self {
         Self {
             fonts,
             covers,
             frame: Frame {
-                canvas: RgbaImage::from_pixel(geometry.width, geometry.height, PAPER),
+                canvas,
                 hits: Vec::new(),
             },
         }
@@ -343,14 +329,9 @@ impl<'a> Painter<'a> {
 impl Painter<'_> {
     fn header(&mut self, b: Bounds, content: &Shelf<'_>) {
         let x = b.margin;
-        let title_width = b.search.x.saturating_sub(x).saturating_sub(12);
-        let width = if b.search.y > 100 {
-            b.search.w
-        } else {
-            title_width
-        };
+        let width = b.geometry.width.saturating_sub(x.saturating_mul(2));
         self.text(
-            Rect::new(x, 22, width, 54),
+            Rect::new(x, 16, width.min(224), 54),
             "Starlex",
             52.0,
             INK,
@@ -364,41 +345,17 @@ impl Painter<'_> {
         let summary = if content.query.trim().is_empty() {
             count
         } else {
-            format!("{count} matched")
+            format!("{count} matching \"{}\"", content.query)
         };
-        self.text(
-            Rect::new(x, 76, width, 30),
-            &summary,
-            24.0,
-            MUTED,
-            Lettering::Body,
-        );
-        let border = if content.editing { ACCENT } else { BORDER };
-        self.panel(
-            b.search,
-            31,
-            if content.editing { 4 } else { 1 },
-            border,
-            SEARCH,
-        );
-        let label = if content.editing {
-            format!("{}│", content.query)
+        let (rect, style) = if b.stacked {
+            (Rect::new(x, 71, width, 30), Lettering::Body)
         } else {
-            "/  Search books & sessions…".to_owned()
+            (
+                Rect::new(x.saturating_add(244), 32, width.saturating_sub(244), 30),
+                Lettering::Right,
+            )
         };
-        let text = b.search.inset(18);
-        self.text(
-            text,
-            &label,
-            24.0,
-            if content.editing { INK } else { MUTED },
-            if content.editing {
-                Lettering::Query
-            } else {
-                Lettering::Body
-            },
-        );
-        self.frame.register(b.search, Hit::Search);
+        self.text(rect, &summary, 24.0, MUTED, style);
     }
 
     fn sessions(&mut self, layout: Layout, content: &Shelf<'_>) {
@@ -427,7 +384,7 @@ impl Painter<'_> {
             let focus = Focus::Session(content.session_start.saturating_add(slot));
             let rect = layout.card(slot);
             self.session(rect, session, content.focus == Some(focus));
-            self.frame.register(rect, Hit::Item(focus));
+            self.frame.register(rect, focus);
         }
     }
 
@@ -467,7 +424,7 @@ impl Painter<'_> {
             let focus = Focus::Book(content.book_start.saturating_add(slot));
             let rect = layout.tile(slot);
             let hit = self.book(rect, b.cover_width, book, content.focus == Some(focus));
-            self.frame.register(hit, Hit::Item(focus));
+            self.frame.register(hit, focus);
         }
     }
 
@@ -665,6 +622,23 @@ impl Painter<'_> {
         rounded(&mut self.frame.canvas, Rect { w, ..rect }, 2, ACCENT);
     }
 
+    pub(crate) fn shadow(&mut self, rect: Rect, radius: u32) {
+        for spread in (1..=6_u32).rev() {
+            let shadow = Rect::new(
+                rect.x.saturating_sub(spread),
+                rect.y.saturating_add(4).saturating_sub(spread),
+                rect.w.saturating_add(spread.saturating_mul(2)),
+                rect.h.saturating_add(spread.saturating_mul(2)),
+            );
+            rounded(
+                &mut self.frame.canvas,
+                shadow,
+                radius.saturating_add(spread),
+                Rgba([31, 28, 24, 12]),
+            );
+        }
+    }
+
     pub(crate) fn panel(
         &mut self,
         rect: Rect,
@@ -812,11 +786,7 @@ impl Painter<'_> {
             let align = match style {
                 Lettering::Cloth | Lettering::Centered => slack * 0.5,
                 Lettering::Right => slack,
-                Lettering::Body
-                | Lettering::Bold
-                | Lettering::Title
-                | Lettering::Tracked
-                | Lettering::Query => 0.0,
+                Lettering::Body | Lettering::Bold | Lettering::Title | Lettering::Tracked => 0.0,
             };
             let origin = (
                 pixels(rect.x) + align,
@@ -844,7 +814,6 @@ pub(crate) enum Lettering {
     Tracked,
     Cloth,
     Centered,
-    Query,
     Right,
 }
 
@@ -852,13 +821,9 @@ impl Lettering {
     const fn tracking(self) -> f32 {
         match self {
             Self::Tracked => 2.5,
-            Self::Body
-            | Self::Bold
-            | Self::Title
-            | Self::Cloth
-            | Self::Centered
-            | Self::Query
-            | Self::Right => 0.0,
+            Self::Body | Self::Bold | Self::Title | Self::Cloth | Self::Centered | Self::Right => {
+                0.0
+            }
         }
     }
 
@@ -866,12 +831,7 @@ impl Lettering {
         match self {
             Self::Cloth => 3,
             Self::Title => 2,
-            Self::Body
-            | Self::Bold
-            | Self::Tracked
-            | Self::Centered
-            | Self::Query
-            | Self::Right => 1,
+            Self::Body | Self::Bold | Self::Tracked | Self::Centered | Self::Right => 1,
         }
     }
 }
@@ -891,21 +851,6 @@ fn text_lines(
             .sum::<f32>()
     };
     let ellipsis = measure("…");
-    if matches!(style, Lettering::Query) && measure(text) > width {
-        let mut used = ellipsis;
-        let mut start = text.len();
-        for (index, cluster) in text.grapheme_indices(true).rev() {
-            let advance = measure(cluster);
-            if used + advance > width {
-                break;
-            }
-            used += advance;
-            start = index;
-        }
-        let tail = text.get(start..).unwrap_or_default();
-        return vec![(format!("…{tail}"), used)];
-    }
-
     for line in 1..=style.lines() {
         if remaining.is_empty() {
             break;
@@ -1013,7 +958,7 @@ fn rounded(canvas: &mut RgbaImage, rect: Rect, radius: u32, color: Rgba<u8>) {
             .skip(count(rect.x.saturating_add(inset)))
             .take(count(rect.w.saturating_sub(inset.saturating_mul(2))))
         {
-            *pixel = color;
+            pixel.blend(&color);
         }
     }
 }
@@ -1081,7 +1026,7 @@ fn spine(canvas: &mut RgbaImage, rect: Rect) {
     }
 }
 
-fn quantity(value: usize, noun: &str) -> String {
+pub(crate) fn quantity(value: usize, noun: &str) -> String {
     let plural = if value == 1 { "" } else { "s" };
     format!("{} {noun}{plural}", grouped(value))
 }
