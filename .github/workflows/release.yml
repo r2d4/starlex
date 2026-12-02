@@ -1,0 +1,96 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    strategy:
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-15
+          - target: x86_64-apple-darwin
+            runner: macos-15
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: starlex/starlex/cli/oss
+    env:
+      RUST_VERSION: "1.100.0"
+      TARGET: ${{ matrix.target }}
+      ARCHIVE: starlex-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: starlex/starlex/cli/oss
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: r2d4/starlex-api
+          ref: main
+          path: starlex/starlex/api/oss
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: r2d4/starlex-data
+          ref: main
+          path: starlex/starlex/data/oss
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup target add --toolchain "$RUST_VERSION" "$TARGET"
+      - name: Build
+        run: cargo +"$RUST_VERSION" build --release --locked --target "$TARGET"
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp "target/$TARGET/release/starlex" LICENSE README.md dist/
+          cd dist
+          tar -czf "$ARCHIVE" starlex LICENSE README.md
+          shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: starlex-${{ matrix.target }}
+          path: |
+            starlex/starlex/cli/oss/dist/*.tar.gz
+            starlex/starlex/cli/oss/dist/*.sha256
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: starlex-*
+          path: dist
+          merge-multiple: true
+      - name: Publish release
+        working-directory: dist
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cat ./*.sha256 > SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" ./*.tar.gz SHA256SUMS.txt --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" ./*.tar.gz SHA256SUMS.txt --verify-tag --generate-notes
+          fi
