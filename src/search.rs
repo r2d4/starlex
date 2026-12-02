@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
@@ -7,16 +5,14 @@ use starlex_api::{
     epub::{BookDocument, SearchHit, search_book},
     wire::WordId,
 };
-use tokio::{task::JoinHandle, time::Instant};
 
 use crate::{
-    client::Client,
     footer::Shortcuts,
     kitty::Screen,
     reader::page_for,
     render::{WordRange, anchor},
     shelf::{ACCENT, BORDER, CARD, INK, Lettering, MUTED, PAPER, Painter, Rect},
-    typeset::{Page, pixels},
+    typeset::Page,
 };
 
 #[derive(Default)]
@@ -26,9 +22,8 @@ pub(crate) struct Search {
     index: usize,
     start: usize,
     rows: Vec<(Rect, usize)>,
-    request: Option<JoinHandle<crate::Result<Vec<SearchHit>>>>,
-    local_deadline: Option<Instant>,
-    failed: bool,
+    capacity: usize,
+    jumped: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -36,94 +31,54 @@ pub(crate) enum Input {
     None,
     Edit,
     Step(bool),
+    Scroll(bool),
     Jump(usize),
     Close,
 }
 
 impl Search {
-    fn cancel(&mut self) {
-        if let Some(job) = self.request.take() {
-            job.abort();
-        }
-        self.local_deadline = None;
-    }
-
-    pub(crate) fn edit(&mut self, book: &BookDocument, client: Option<&Client>) {
-        self.cancel();
-        self.index = 0;
-        self.start = 0;
-        self.hits.clear();
-        self.rows.clear();
-        self.failed = false;
-        let query = self.query.trim();
-        if query.is_empty() {
-            return;
-        }
-        let Some(deadline) = Instant::now().checked_add(Duration::from_millis(125)) else {
-            return;
-        };
-        if let Some(api) = client {
-            let connection = api.clone();
-            let id = book.id.clone();
-            let needle = query.to_owned();
-            self.request = Some(tokio::spawn(async move {
-                tokio::time::sleep_until(deadline).await;
-                connection
-                    .get(&["books", &id], &[("q", needle.as_str()), ("limit", "50")])
-                    .await
-            }));
-        } else {
-            self.local_deadline = Some(deadline);
-        }
-    }
-
-    pub(crate) async fn ready(search: &mut Option<Self>, book: &BookDocument) {
-        let Some(state) = search.as_mut() else {
-            return std::future::pending::<()>().await;
-        };
-        if let Some(job) = state.request.as_mut() {
-            let result = job.await;
-            state.request = None;
-            if let Ok(Ok(hits)) = result {
-                state.hits = hits;
-            } else {
-                state.failed = true;
-            }
-        } else if let Some(deadline) = state.local_deadline {
-            tokio::time::sleep_until(deadline).await;
-            state.local_deadline = None;
-            state.hits = search_book(book, &state.query, 50);
-        } else {
-            std::future::pending::<()>().await;
-        }
-    }
-
-    pub(crate) fn first(&mut self, position: WordId) {
+    pub(crate) fn edit(&mut self, book: &BookDocument, position: WordId) {
+        self.hits = search_book(book, &self.query, 200);
         self.index = self
             .hits
             .iter()
             .position(|hit| anchor(hit.start) >= anchor(position))
             .unwrap_or_default();
+        self.start = 0;
+        self.jumped = None;
     }
 
     pub(crate) fn step(&mut self, forward: bool) {
-        let count = self.hits.len();
+        self.index = step_index(self.index, self.hits.len(), forward);
+    }
+
+    pub(crate) fn scroll(&mut self, forward: bool) {
+        let offset = self.capacity.max(1);
+        let last = self.hits.len().saturating_sub(1);
         self.index = if forward {
-            self.index
-                .saturating_add(1)
-                .checked_rem(count)
-                .unwrap_or_default()
-        } else if self.index == 0 {
-            count.saturating_sub(1)
+            self.index.saturating_add(offset).min(last)
         } else {
-            self.index.saturating_sub(1)
+            self.index.saturating_sub(offset)
         };
     }
 
-    pub(crate) fn range(&self, index: usize) -> Option<WordRange> {
+    pub(crate) fn next(&mut self, forward: bool) -> Option<WordRange> {
+        let index = step_index(self.jumped.unwrap_or(self.index), self.hits.len(), forward);
+        self.jump(index)
+    }
+
+    pub(crate) fn jump(&mut self, index: usize) -> Option<WordRange> {
+        let range = self.range(index)?;
+        self.index = index;
+        self.jumped = Some(index);
+        Some(range)
+    }
+
+    fn range(&self, index: usize) -> Option<WordRange> {
         let start = self.hits.get(index)?.start;
         let words = self
             .query
+            .trim()
             .split(|character: char| {
                 character.is_whitespace() && !matches!(character, '\u{00a0}' | '\u{202f}')
             })
@@ -139,67 +94,56 @@ impl Search {
         ))
     }
 
-    fn message(&self) -> &str {
-        if self.request.is_some() || self.local_deadline.is_some() {
-            "Searching…"
-        } else if self.failed {
-            "Search unavailable"
-        } else {
-            "No matches"
+    fn count(&self) -> String {
+        match self.hits.len() {
+            0 if self.query.trim().is_empty() => String::new(),
+            0 => "No matches".to_owned(),
+            1 => "1 / 1 match".to_owned(),
+            count => format!("{} / {count} matches", self.index.saturating_add(1)),
         }
     }
 
     pub(crate) fn status(&self) -> (String, String) {
-        let count = if self.hits.is_empty() {
-            String::new()
-        } else {
-            format!("{}/{}", self.index.saturating_add(1), self.hits.len())
-        };
-        (format!("/ {}█", self.query), count)
+        (format!("/ {}", self.query), self.count())
     }
 
-    pub(crate) fn has_popup(&self) -> bool {
-        !self.query.trim().is_empty()
-    }
-
-    pub(crate) fn paint(&mut self, painter: &mut Painter<'_>, screen: Screen, pages: &[Page]) {
+    pub(crate) fn paint(
+        &mut self,
+        painter: &mut Painter<'_>,
+        screen: Screen,
+        book: &BookDocument,
+        pages: &[Page],
+    ) {
         self.rows.clear();
         let geometry = screen.geometry();
-        let margin = geometry.width.checked_div(24).unwrap_or_default().min(40);
-        let pad = 8_u32;
-        let width = geometry
-            .width
-            .saturating_sub(margin.saturating_mul(2))
-            .min(1120);
-        let stride = geometry
-            .height
-            .checked_div(9)
-            .unwrap_or_default()
-            .clamp(1, 44);
-        let capacity = geometry
-            .height
-            .checked_div(2)
-            .unwrap_or_default()
-            .saturating_sub(24)
-            .checked_div(stride)
-            .unwrap_or_default()
-            .clamp(1, 6);
-        let count = usize::try_from(capacity).unwrap_or(6).min(self.hits.len());
+        let width = geometry.width.saturating_mul(76).div_euclid(100).min(1280);
+        let stride = 94_u32;
+        self.capacity = usize::try_from(
+            geometry
+                .height
+                .saturating_sub(146)
+                .div_euclid(stride)
+                .clamp(1, 6),
+        )
+        .unwrap_or(6);
+        let count = self.capacity.min(self.hits.len());
         let height = stride
             .saturating_mul(u32::try_from(count.max(1)).unwrap_or(6))
-            .saturating_add(pad.saturating_mul(2));
+            .saturating_add(104);
         let card = Rect::new(
-            geometry
-                .width
-                .saturating_sub(width)
-                .checked_div(2)
-                .unwrap_or_default(),
-            geometry.height.saturating_sub(height.saturating_add(12)),
+            geometry.width.saturating_sub(width).div_euclid(2),
+            geometry.height.saturating_sub(height.saturating_add(38)),
             width,
             height,
         );
-        painter.shadow(card, 14);
-        painter.panel(card, 14, 1, BORDER, PAPER);
+        painter.shadow(card, 24);
+        painter.panel(card, 24, 1, BORDER, PAPER);
+        let inner = card.inset(18);
+        self.paint_header(painter, Rect { h: 62, ..inner });
+        let results = Rect {
+            y: inner.y.saturating_add(70),
+            ..inner
+        };
         self.start = self
             .start
             .clamp(
@@ -207,10 +151,10 @@ impl Search {
                 self.index,
             )
             .min(self.hits.len().saturating_sub(count));
-        let inner = card.inset(pad);
         if count == 0 {
-            painter.text(inner.inset(6), self.message(), 22.0, MUTED, Lettering::Body);
+            self.paint_message(painter, results);
         }
+        let needle = self.query.trim().replace('\u{00ad}', "").to_lowercase();
         for (slot, (index, hit)) in self
             .hits
             .iter()
@@ -219,22 +163,83 @@ impl Search {
             .take(count)
             .enumerate()
         {
-            let row = Rect::new(
-                inner.x,
-                inner
+            let row = Rect {
+                y: results
                     .y
                     .saturating_add(stride.saturating_mul(u32::try_from(slot).unwrap_or_default())),
-                inner.w,
-                stride.saturating_sub(4),
-            );
-            let label = format!(
-                "Ch {} · {}",
-                hit.start.chapter.saturating_add(1),
-                excerpt(&hit.text, &self.query),
-            );
+                h: stride.saturating_sub(4),
+                ..results
+            };
             let page = page_for(pages, hit.start).saturating_add(1);
-            paint_row(painter, row, &label, page, index == self.index);
+            paint_row(painter, row, hit, &needle, book, page, index == self.index);
             self.rows.push((row, index));
+        }
+    }
+
+    fn paint_header(&self, painter: &mut Painter<'_>, rect: Rect) {
+        painter.panel(rect, 15, 2, ACCENT, INPUT);
+        let text = rect.inset(13);
+        let count = self.count();
+        let right = text.w.div_euclid(2).min(240);
+        let reserved = if count.is_empty() { 0 } else { right };
+        let empty = self.query.trim().is_empty();
+        let query = if empty {
+            "Search in this book…".to_owned()
+        } else {
+            format!("/ {}█", self.query)
+        };
+        painter.text(
+            Rect {
+                w: text.w.saturating_sub(reserved),
+                ..text
+            },
+            &query,
+            32.0,
+            if empty { MUTED } else { INK },
+            Lettering::Body,
+        );
+        painter.text(
+            Rect::new(
+                text.x.saturating_add(text.w.saturating_sub(right)),
+                text.y.saturating_add(4),
+                right,
+                text.h,
+            ),
+            &count,
+            24.0,
+            ACCENT,
+            Lettering::Right,
+        );
+    }
+
+    fn paint_message(&self, painter: &mut Painter<'_>, rect: Rect) {
+        let text = rect.inset(14);
+        if self.query.trim().is_empty() {
+            painter.text(
+                text,
+                "Type to search passages in this book",
+                28.0,
+                MUTED,
+                Lettering::Body,
+            );
+            painter.text(
+                Rect {
+                    y: text.y.saturating_add(39),
+                    ..text
+                },
+                "↑↓ select · Enter jump · Esc close",
+                22.0,
+                MUTED,
+                Lettering::Body,
+            );
+        } else {
+            painter.text(
+                text,
+                &format!("No passages match \"{}\"", self.query.trim()),
+                28.0,
+                INK,
+                Lettering::Body,
+            );
         }
     }
 
@@ -242,6 +247,7 @@ impl Search {
         let mut bar = Shortcuts::default();
         bar.add("[↑↓] Select", &[KeyCode::Up, KeyCode::Down]);
         bar.add("[enter] Jump", &[KeyCode::Enter]);
+        bar.add("[ctrl+u] Clear", &[KeyCode::Char('u')]);
         bar.add("[esc] Close", &[KeyCode::Esc]);
         bar
     }
@@ -284,6 +290,12 @@ impl Search {
             KeyCode::Down => Input::Step(true),
             KeyCode::Up | KeyCode::BackTab => Input::Step(false),
             KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => Input::Step(false),
+            KeyCode::PageUp => Input::Scroll(false),
+            KeyCode::PageDown => Input::Scroll(true),
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.query.clear();
+                Input::Edit
+            }
             KeyCode::Backspace => {
                 self.query.pop();
                 Input::Edit
@@ -300,8 +312,6 @@ impl Search {
             | KeyCode::Right
             | KeyCode::Home
             | KeyCode::End
-            | KeyCode::PageUp
-            | KeyCode::PageDown
             | KeyCode::Tab
             | KeyCode::Delete
             | KeyCode::Insert
@@ -321,27 +331,68 @@ impl Search {
     }
 }
 
-impl Drop for Search {
-    fn drop(&mut self) {
-        self.cancel();
+const INPUT: image::Rgba<u8> = image::Rgba([244, 239, 229, 255]);
+
+fn step_index(index: usize, count: usize, forward: bool) -> usize {
+    if forward {
+        index
+            .saturating_add(1)
+            .checked_rem(count)
+            .unwrap_or_default()
+    } else if index == 0 {
+        count.saturating_sub(1)
+    } else {
+        index.saturating_sub(1)
     }
 }
 
-fn paint_row(painter: &mut Painter<'_>, row: Rect, label: &str, page: usize, selected: bool) {
+fn chapter_title(book: &BookDocument, id: WordId) -> Option<&str> {
+    let chapter = usize::try_from(id.chapter).ok()?;
+    let block = usize::try_from(id.block).ok()?;
+    book.toc
+        .iter()
+        .filter(|entry| {
+            entry.chapter == chapter && entry.block <= block && !entry.title.trim().is_empty()
+        })
+        .max_by_key(|entry| (entry.block, entry.depth))
+        .map(|entry| entry.title.as_str())
+        .or_else(|| {
+            book.chapters
+                .get(chapter)
+                .map(|entry| entry.title.as_str())
+                .filter(|title| !title.trim().is_empty())
+        })
+}
+
+fn paint_row(
+    painter: &mut Painter<'_>,
+    row: Rect,
+    hit: &SearchHit,
+    needle: &str,
+    book: &BookDocument,
+    page: usize,
+    selected: bool,
+) {
     if selected {
-        painter.panel(row, 8, 2, ACCENT, CARD);
+        painter.panel(row, 12, 2, ACCENT, CARD);
     }
-    let text = row.inset(8);
-    let size = pixels(text.h).clamp(8.0, 22.0);
-    let right = text.w.checked_div(3).unwrap_or_default().min(106);
+    let text = row.inset(13);
+    let fallback;
+    let title = if let Some(title) = chapter_title(book, hit.start) {
+        title
+    } else {
+        fallback = format!("Chapter {}", hit.start.chapter.saturating_add(1));
+        &fallback
+    };
+    let right = text.w.div_euclid(3).min(124);
     painter.text(
         Rect {
-            w: text.w.saturating_sub(right.saturating_add(8)),
+            w: text.w.saturating_sub(right),
             ..text
         },
-        label,
-        size,
-        INK,
+        title,
+        23.0,
+        MUTED,
         Lettering::Body,
     );
     painter.text(
@@ -349,27 +400,41 @@ fn paint_row(painter: &mut Painter<'_>, row: Rect, label: &str, page: usize, sel
             text.x.saturating_add(text.w.saturating_sub(right)),
             text.y,
             right,
-            text.h,
+            28,
         ),
         &format!("p. {page}"),
-        size,
-        if selected { ACCENT } else { MUTED },
+        23.0,
+        ACCENT,
         Lettering::Right,
     );
+    let snippet = Rect {
+        y: text.y.saturating_add(30),
+        h: 36,
+        ..text
+    };
+    if let Some(parts) = excerpt(&hit.text, needle) {
+        painter.match_text(snippet, parts);
+    } else {
+        painter.text(snippet, &hit.text, 30.0, INK, Lettering::Body);
+    }
 }
 
-fn excerpt(text: &str, query: &str) -> String {
-    let clean = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let needle = query.trim().to_lowercase();
-    let lower = clean.to_lowercase();
-    let Some(prefix) = lower.find(&needle).and_then(|index| lower.get(..index)) else {
-        return clean;
-    };
-    let skip = prefix.chars().count().saturating_sub(12);
-    if skip == 0 {
-        return clean;
+fn excerpt<'a>(text: &'a str, needle: &str) -> Option<(&'a str, &'a str, &'a str)> {
+    let lower = text.to_lowercase();
+    let start = lower.find(needle)?;
+    let end = start.saturating_add(needle.len());
+    let mut offset = 0_usize;
+    let mut left = None;
+    for (index, character) in text.char_indices() {
+        offset = offset.saturating_add(character.to_lowercase().map(char::len_utf8).sum());
+        if offset > start && left.is_none() {
+            left = Some(index);
+        }
+        if offset >= end {
+            let from = left?;
+            let to = index.saturating_add(character.len_utf8());
+            return Some((text.get(..from)?, text.get(from..to)?, text.get(to..)?));
+        }
     }
-    let mut snippet = String::from("…");
-    snippet.extend(clean.chars().skip(skip));
-    snippet
+    None
 }

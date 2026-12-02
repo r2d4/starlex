@@ -276,10 +276,14 @@ impl Shelf<'_> {
         let b = layout.bounds;
         let mut painter = Painter::new(b.geometry, fonts, covers);
         painter.header(b, self);
-        if !self.sessions.is_empty() {
-            painter.sessions(layout, self);
+        if !self.query.is_empty() && self.sessions.is_empty() && self.books.is_empty() {
+            painter.empty_search(b, self.query);
+        } else {
+            if !self.sessions.is_empty() {
+                painter.sessions(layout, self);
+            }
+            painter.library(layout, self);
         }
-        painter.library(layout, self);
         painter.frame
     }
 
@@ -342,11 +346,13 @@ impl Painter<'_> {
             quantity(content.sessions.len(), "session"),
             quantity(content.books.len(), "book")
         );
-        let summary = if content.query.trim().is_empty() {
-            count
-        } else {
-            format!("{count} matching \"{}\"", content.query)
-        };
+        if !content.query.is_empty() {
+            let matches = content.sessions.len().saturating_add(content.books.len());
+            if matches > 0 {
+                self.filter_badge(b, width, content.query, matches);
+            }
+            return;
+        }
         let (rect, style) = if b.stacked {
             (Rect::new(x, 71, width, 30), Lettering::Body)
         } else {
@@ -355,7 +361,54 @@ impl Painter<'_> {
                 Lettering::Right,
             )
         };
-        self.text(rect, &summary, 24.0, MUTED, style);
+        self.text(rect, &count, 24.0, MUTED, style);
+    }
+
+    fn filter_badge(&mut self, b: Bounds, width: u32, query: &str, matches: usize) {
+        let (x, y, available) = if b.stacked {
+            (b.margin, 66, width)
+        } else {
+            (b.margin.saturating_add(244), 25, width.saturating_sub(244))
+        };
+        let badge = Rect::new(x, y, available.min(680), 39);
+        let tint = Rgba([246, 226, 214, 255]);
+        self.panel(badge, 13, 1, Rgba([225, 192, 173, 255]), tint);
+        let text = Rect::new(
+            badge.x.saturating_add(12),
+            badge.y.saturating_add(6),
+            badge.w.saturating_sub(24),
+            28,
+        );
+        self.text(
+            text,
+            &format!(
+                "Filter: \"{query}\" · {} {}",
+                grouped(matches),
+                if matches == 1 { "match" } else { "matches" }
+            ),
+            23.0,
+            ACCENT,
+            Lettering::Body,
+        );
+    }
+
+    fn empty_search(&mut self, b: Bounds, query: &str) {
+        let width = b.geometry.width.saturating_sub(b.margin.saturating_mul(2));
+        let y = b.geometry.height.div_euclid(3).max(125);
+        self.text(
+            Rect::new(b.margin, y, width, 42),
+            &format!("No books or sessions match \"{query}\""),
+            34.0,
+            INK,
+            Lettering::Centered,
+        );
+        self.text(
+            Rect::new(b.margin, y.saturating_add(53), width, 32),
+            "Press Esc to clear search",
+            25.0,
+            MUTED,
+            Lettering::Centered,
+        );
     }
 
     fn sessions(&mut self, layout: Layout, content: &Shelf<'_>) {
@@ -756,6 +809,62 @@ impl Painter<'_> {
         self.text(author_rect, author, size * 0.72, GOLD, Lettering::Centered);
     }
 
+    pub(crate) fn match_text(&mut self, rect: Rect, (before, matched, after): (&str, &str, &str)) {
+        let Some((regular, bold)) = self.fonts.fallback(0).zip(self.fonts.fallback(2)) else {
+            return;
+        };
+        let size = 30.0;
+        let width = pixels(rect.w);
+        let match_width = advance(bold, matched, size, 0.0);
+        let padding = 10.0;
+        let context = (width - match_width - padding).clamp(0.0, width.min(220.0));
+        let prefix = tail_context(regular, before, size, context);
+        let x = pixels(rect.x);
+        let y = pixels(rect.y);
+        let start = x + advance(regular, &prefix, size, 0.0);
+        let budget = (x + width - start - padding).max(0.0);
+        let fitted = text_lines(bold, matched, size, budget, Lettering::Bold);
+        let Some(&(ref term, span)) = fitted.first() else {
+            self.text(rect, matched, size, ACCENT, Lettering::Bold);
+            return;
+        };
+        let pill = Rect::new(
+            start.to_u32().unwrap_or_default(),
+            rect.y,
+            (span + padding).ceil().to_u32().unwrap_or_default(),
+            rect.h,
+        );
+        rounded(&mut self.frame.canvas, pill, 7, Rgba([247, 220, 156, 255]));
+        letter(
+            &mut self.frame.canvas,
+            regular,
+            &prefix,
+            size,
+            (x, y),
+            (0.0, INK),
+        );
+        letter(
+            &mut self.frame.canvas,
+            bold,
+            term,
+            size,
+            (start + 5.0, y),
+            (0.0, ACCENT),
+        );
+        let following = start + span + padding;
+        for (suffix, _) in text_lines(regular, after, size, x + width - following, Lettering::Body)
+        {
+            letter(
+                &mut self.frame.canvas,
+                regular,
+                &suffix,
+                size,
+                (following, y),
+                (0.0, INK),
+            );
+        }
+    }
+
     pub(crate) fn text(
         &mut self,
         rect: Rect,
@@ -836,6 +945,38 @@ impl Lettering {
     }
 }
 
+fn advance(font: &Font, text: &str, size: f32, tracking: f32) -> f32 {
+    text.chars()
+        .map(|ch| font.metrics(ch, size).advance_width.ceil() + tracking)
+        .sum()
+}
+
+fn tail_context(font: &Font, text: &str, size: f32, width: f32) -> String {
+    if advance(font, text, size, 0.0) <= width {
+        return text.to_owned();
+    }
+    let mut used = advance(font, "…", size, 0.0);
+    if used > width {
+        return String::new();
+    }
+    let mut start = text.len();
+    for (offset, cluster) in text.grapheme_indices(true).rev() {
+        used += advance(font, cluster, size, 0.0);
+        if used > width {
+            break;
+        }
+        start = offset;
+    }
+    let tail = text.get(start..).unwrap_or_default();
+    let context = tail
+        .split_once(char::is_whitespace)
+        .map_or(
+            tail,
+            |(_, rest)| if rest.trim().is_empty() { tail } else { rest },
+        );
+    format!("…{context}")
+}
+
 fn text_lines(
     font: &Font,
     text: &str,
@@ -845,11 +986,7 @@ fn text_lines(
 ) -> Vec<(String, f32)> {
     let mut fitting = Vec::new();
     let mut remaining = text;
-    let measure = |part: &str| {
-        part.chars()
-            .map(|ch| font.metrics(ch, size).advance_width.ceil() + style.tracking())
-            .sum::<f32>()
-    };
+    let measure = |part: &str| advance(font, part, size, style.tracking());
     let ellipsis = measure("…");
     for line in 1..=style.lines() {
         if remaining.is_empty() {

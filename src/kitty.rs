@@ -191,10 +191,6 @@ impl Terminal {
         })
     }
 
-    pub(crate) fn footer(&mut self, screen: Screen, lines: [&str; 2]) -> io::Result<()> {
-        self.synchronized(|term| term.footer_lines(screen, lines))
-    }
-
     fn footer_lines(&mut self, screen: Screen, lines: [&str; 2]) -> io::Result<()> {
         if self.footer.as_ref().is_none_or(|&(previous, ref old)| {
             previous != screen || old.each_ref().map(String::as_str) != lines

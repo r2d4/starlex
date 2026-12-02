@@ -563,7 +563,7 @@ impl Home {
             session_start: self.session_start,
             book_start: self.book_start,
             focus: self.focus,
-            query: &self.query,
+            query: self.query.trim(),
         })
     }
 
