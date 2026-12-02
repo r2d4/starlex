@@ -1,6 +1,9 @@
 pub mod cli;
 pub mod client;
+pub mod covers;
+pub mod home;
 pub mod kitty;
+pub mod overlay;
 pub mod reader;
 pub mod render;
 #[path = "runtime.env.rs"]

@@ -34,7 +34,11 @@ pub(crate) struct Cli {
 #[derive(Subcommand)]
 enum Command {
     #[command(about = "Open an EPUB or resume reading")]
-    Open { target: Option<String> },
+    Open {
+        #[arg(long, conflicts_with = "target")]
+        home: bool,
+        target: Option<String>,
+    },
     #[command(about = "Run a headless Starlex server")]
     Serve {
         #[arg(long)]
@@ -149,6 +153,7 @@ impl Cli {
     pub(crate) async fn run(self) -> Result<()> {
         let command = self.command.unwrap_or(Command::Open {
             target: self.target,
+            home: false,
         });
         match command {
             Command::Skill { action } => skill::run(&action),
@@ -160,7 +165,7 @@ impl Cli {
                 config.bind = bind.unwrap_or(config.bind);
                 serve(config).await
             }
-            Command::Open { target } => {
+            Command::Open { target, home } => {
                 let config = Config::load(self.config)?;
                 if let Some(path) = target.as_deref().map(Path::new).filter(|path| {
                     path.extension()
@@ -171,7 +176,7 @@ impl Cli {
                     return reader::local(path, &config).await;
                 }
                 let (client, embedded) = Client::connect(&config).await?;
-                let result = reader::open(&client, target.as_deref(), &config).await;
+                let result = reader::open(&client, target.as_deref(), home, &config).await;
                 drop(embedded);
                 result
             }

@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeSet,
     path::Path,
+    sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -8,100 +9,149 @@ use crossterm::event::{
     Event, EventStream, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
     MouseEventKind,
 };
-use futures_util::{SinkExt, StreamExt, future};
+use futures_util::StreamExt;
 use num_traits::ToPrimitive;
 use reqwest::Method;
 use serde_json::json;
 use starlex_api::{
     epub::{self, Block, BookDocument},
     wire::{
-        ApiMeta, ApiSession, BookSummary, CreateMetaInput, SessionStatus, UpdateSessionInput,
-        WebSocketClientFrame, WebSocketServerFrame, WordId,
+        ApiMeta, ApiSession, CreateMetaInput, SessionStatus, UpdateSessionInput,
+        WebSocketServerFrame, WordId,
     },
 };
-use tokio_tungstenite::tungstenite::Message;
 
 use crate::{
     Result,
-    client::{Client, Socket},
+    client::{self, Client, Socket},
+    covers::Covers,
+    home::{self, Destination},
     kitty::{Screen, Terminal},
+    overlay::{Action, Overlay, Search},
     render::{Rasterizer, RenderedPage, WordRange, anchor},
-    runtime::{Config, home},
+    runtime::Config,
     typeset::{self, Fonts, Images, Item, Page},
 };
 
-struct Sync<'a> {
-    client: &'a Client,
+struct Sync {
+    client: Client,
     session: ApiSession,
     identity: String,
     socket: Option<Socket>,
 }
 
-impl<'a> Sync<'a> {
-    async fn new(client: &'a Client, book: &str) -> Result<Self> {
-        let mut socket = client.socket().await?;
-        let subscription = WebSocketClientFrame::Subscribe {
-            book_id: Some(book.to_owned()),
-        };
-        socket
-            .send(Message::Text(serde_json::to_string(&subscription)?.into()))
-            .await?;
-        let session = client.open_session(book).await?;
+impl Sync {
+    fn new(client: &Client, session: ApiSession, socket: Socket) -> Result<Self> {
         let time = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         Ok(Self {
-            client,
+            client: client.clone(),
             session,
             identity: format!("terminal-{}-{time}", std::process::id()),
             socket: Some(socket),
         })
     }
+}
 
-    async fn next(&mut self) -> Result<Option<WebSocketServerFrame>> {
-        let Some(socket) = self.socket.as_mut() else {
-            return future::pending().await;
-        };
-        match socket.next().await.transpose()? {
-            Some(Message::Text(text)) => Ok(Some(serde_json::from_str(&text)?)),
-            None | Some(Message::Close(_)) => {
-                self.socket = None;
-                Err("Live connection to Starlex closed".into())
+pub(crate) async fn open(
+    client: &Client,
+    target: Option<&str>,
+    start_home: bool,
+    config: &Config,
+) -> Result<()> {
+    let fonts = Arc::new(Fonts::discover(
+        config.font.as_deref(),
+        &crate::runtime::home()?,
+    )?);
+    let destination = if start_home {
+        Destination::Home
+    } else if let Some(query) = target {
+        Destination::Book(client.find_book(query).await?)
+    } else {
+        client
+            .sessions(None, true)
+            .await?
+            .into_iter()
+            .next()
+            .map_or(Destination::Home, |session| {
+                Destination::Session(Box::new(session))
+            })
+    };
+    let mut terminal = Terminal::enter()?;
+    let mut input = EventStream::new();
+    Box::pin(interact(
+        client,
+        &fonts,
+        &mut terminal,
+        &mut input,
+        None,
+        destination,
+    ))
+    .await
+}
+
+async fn interact(
+    client: &Client,
+    fonts: &Arc<Fonts>,
+    terminal: &mut Terminal,
+    input: &mut EventStream,
+    mut reader: Option<Reader>,
+    mut destination: Destination,
+) -> Result<()> {
+    let mut covers = Covers::default();
+    loop {
+        let show_home = matches!(destination, Destination::Home);
+        match destination {
+            Destination::Quit => return Ok(()),
+            Destination::Book(ref id) => {
+                let session = client.open_session(id).await?;
+                reader = Some(load(client, session, fonts).await?);
             }
-            Some(Message::Ping(_)) => {
-                socket.flush().await?;
-                Ok(None)
+            Destination::Session(session) => {
+                let active = client.resume(*session).await?;
+                reader = Some(load(client, active, fonts).await?);
             }
-            Some(Message::Pong(_) | Message::Binary(_) | Message::Frame(_)) => Ok(None),
+            Destination::Return | Destination::Home => {}
+        }
+        if !show_home
+            && let Some(book) = reader.as_mut()
+            && book.run(terminal, input).await? == Change::Quit
+        {
+            return Ok(());
+        }
+        destination = home::run(
+            client,
+            terminal,
+            input,
+            fonts,
+            &mut covers,
+            reader.is_some(),
+        )
+        .await?;
+        if matches!(destination, Destination::Return)
+            && let Some(book) = reader.as_mut()
+            && !book.restore().await?
+        {
+            reader = None;
         }
     }
 }
 
-pub(crate) async fn open(client: &Client, target: Option<&str>, config: &Config) -> Result<()> {
-    let mut terminal = Terminal::enter()?;
-    let mut input = EventStream::new();
-    let id = if let Some(query) = target {
-        client.find_book(query).await?
-    } else if let Some(session) = client.sessions(None, true).await?.into_iter().next() {
-        session.book_id
-    } else {
-        let books = client.books(None).await?;
-        let Some(id) = pick(&mut terminal, &mut input, &books).await? else {
-            return Ok(());
-        };
-        id
-    };
-    let book = client.book(&id).await?;
+async fn load(client: &Client, session: ApiSession, fonts: &Arc<Fonts>) -> Result<Reader> {
+    let id = &session.book_id;
+    let socket = client.subscribe(Some(id.clone())).await?;
+    let (book, highlights) =
+        tokio::try_join!(client.book(id), client.meta(Some(id), Some("highlight")),)?;
     let mut images = Images::new();
     for member in image_paths(&book) {
-        if let Ok(bytes) = client.image(&id, member).await
+        if let Ok(bytes) = client.image(&book.id, member).await
             && let Ok(image) = image::load_from_memory(&bytes)
         {
             images.insert(member.to_owned(), image.into_rgba8());
         }
     }
-    let sync = Sync::new(client, &id).await?;
-    let highlights = client.meta(Some(&id), Some("highlight")).await?;
-    let mut reader = Reader::new(book, images, config, highlights, Some(sync))?;
-    reader.run(&mut terminal, &mut input).await
+    let latest = client.session(Some(id), Some(&session.id)).await?;
+    let sync = Sync::new(client, latest, socket)?;
+    Reader::new(book, images, Arc::clone(fonts), highlights, Some(sync))
 }
 
 pub(crate) async fn local(input_path: &Path, config: &Config) -> Result<()> {
@@ -116,9 +166,28 @@ pub(crate) async fn local(input_path: &Path, config: &Config) -> Result<()> {
             images.insert(member.to_owned(), image.into_rgba8());
         }
     }
-    let mut reader = Reader::new(book, images, config, Vec::new(), None)?;
+    let fonts = Arc::new(Fonts::discover(
+        config.font.as_deref(),
+        &crate::runtime::home()?,
+    )?);
+    let mut reader = Reader::new(book, images, Arc::clone(&fonts), Vec::new(), None)?;
     let mut terminal = Terminal::enter()?;
-    reader.run(&mut terminal, &mut EventStream::new()).await
+    let mut input = EventStream::new();
+    if reader.run(&mut terminal, &mut input).await? == Change::Home {
+        let (client, embedded) = Client::connect(config).await?;
+        let result = Box::pin(interact(
+            &client,
+            &fonts,
+            &mut terminal,
+            &mut input,
+            Some(reader),
+            Destination::Home,
+        ))
+        .await;
+        drop(embedded);
+        return result;
+    }
+    Ok(())
 }
 
 fn image_paths(book: &BookDocument) -> BTreeSet<&str> {
@@ -138,98 +207,6 @@ fn image_paths(book: &BookDocument) -> BTreeSet<&str> {
 fn quit(key: KeyCode, modifiers: KeyModifiers) -> bool {
     key == KeyCode::Char('q')
         || (key == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL))
-}
-
-async fn pick(
-    terminal: &mut Terminal,
-    input: &mut EventStream,
-    books: &[BookSummary],
-) -> Result<Option<String>> {
-    if books.is_empty() {
-        return Err(
-            "No EPUBs in the Starlex library. Set --books-dir or open an EPUB file.".into(),
-        );
-    }
-    let mut index = 0_usize;
-    loop {
-        let screen = Screen::measure()?;
-        let count = usize::from(screen.rows().saturating_sub(2).max(1));
-        let start = index.saturating_sub(index.checked_rem(count).unwrap_or_default());
-        let mut labels =
-            vec!["Starlex library  •  ↑/↓ select  •  Enter open  •  Q quit".to_owned()];
-        labels.extend(
-            books
-                .iter()
-                .enumerate()
-                .skip(start)
-                .take(count)
-                .map(|(item, book)| {
-                    let cursor = if item == index { "›" } else { " " };
-                    format!("{cursor} {} — {}", book.title, book.author)
-                }),
-        );
-        terminal.menu(screen, &labels)?;
-        match input.next().await.transpose()? {
-            Some(Event::Key(key)) if key.kind != KeyEventKind::Release => match key.code {
-                code if quit(code, key.modifiers) || code == KeyCode::Esc => return Ok(None),
-                KeyCode::Up => index = index.saturating_sub(1),
-                KeyCode::Down => index = index.saturating_add(1).min(books.len().saturating_sub(1)),
-                KeyCode::Enter => return Ok(books.get(index).map(|book| book.id.clone())),
-                KeyCode::Backspace
-                | KeyCode::Home
-                | KeyCode::End
-                | KeyCode::Tab
-                | KeyCode::BackTab
-                | KeyCode::Delete
-                | KeyCode::Insert
-                | KeyCode::F(_)
-                | KeyCode::Char(_)
-                | KeyCode::Null
-                | KeyCode::CapsLock
-                | KeyCode::ScrollLock
-                | KeyCode::NumLock
-                | KeyCode::PrintScreen
-                | KeyCode::Pause
-                | KeyCode::Menu
-                | KeyCode::KeypadBegin
-                | KeyCode::Media(_)
-                | KeyCode::Modifier(_)
-                | KeyCode::Esc
-                | KeyCode::Left
-                | KeyCode::Right
-                | KeyCode::PageUp
-                | KeyCode::PageDown => {}
-            },
-            Some(Event::Mouse(mouse)) => match mouse.kind {
-                MouseEventKind::Up(MouseButton::Left)
-                    if mouse.row > 0 && usize::from(mouse.row) <= count =>
-                {
-                    let item = start.saturating_add(usize::from(mouse.row.saturating_sub(1)));
-                    if let Some(book) = books.get(item) {
-                        return Ok(Some(book.id.clone()));
-                    }
-                }
-                MouseEventKind::ScrollUp => index = index.saturating_sub(1),
-                MouseEventKind::ScrollDown => {
-                    index = index.saturating_add(1).min(books.len().saturating_sub(1));
-                }
-                MouseEventKind::Down(_)
-                | MouseEventKind::Up(_)
-                | MouseEventKind::Drag(_)
-                | MouseEventKind::Moved
-                | MouseEventKind::ScrollLeft
-                | MouseEventKind::ScrollRight => {}
-            },
-            None => return Ok(None),
-            Some(
-                Event::FocusGained
-                | Event::FocusLost
-                | Event::Paste(_)
-                | Event::Resize(_, _)
-                | Event::Key(_),
-            ) => {}
-        }
-    }
 }
 
 pub(crate) fn progress(index: usize, total: usize) -> f64 {
@@ -268,10 +245,10 @@ fn ordered(from: WordId, to: WordId) -> WordRange {
     }
 }
 
-struct Reader<'a> {
+struct Reader {
     book: BookDocument,
     images: Images,
-    fonts: Fonts,
+    fonts: Arc<Fonts>,
     screen: Screen,
     pages: Vec<Page>,
     rasterizer: Rasterizer,
@@ -279,12 +256,12 @@ struct Reader<'a> {
     highlights: Vec<ApiMeta>,
     selection: Option<WordRange>,
     press: Option<(u16, u16, Option<WordId>)>,
-    sync: Option<Sync<'a>>,
+    sync: Option<Sync>,
     index: usize,
     position: WordId,
     last_scroll: Option<Instant>,
     points: f32,
-    menu: bool,
+    overlay: Option<Overlay>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -293,18 +270,18 @@ enum Change {
     Paint,
     Page,
     Quit,
+    Home,
 }
 
-impl<'a> Reader<'a> {
+impl Reader {
     fn new(
         book: BookDocument,
         images: Images,
-        config: &Config,
+        fonts: Arc<Fonts>,
         highlights: Vec<ApiMeta>,
-        sync: Option<Sync<'a>>,
+        sync: Option<Sync>,
     ) -> Result<Self> {
         let screen = Screen::measure()?;
-        let fonts = Fonts::discover(config.font.as_deref(), &home()?)?;
         let points = 16.0;
         let pages = typeset::paginate(&book, &fonts, &images, screen.geometry(), points);
         if pages.is_empty() {
@@ -340,23 +317,51 @@ impl<'a> Reader<'a> {
             position,
             last_scroll: None,
             points,
-            menu: false,
+            overlay: None,
         })
     }
 
-    async fn run(&mut self, terminal: &mut Terminal, input: &mut EventStream) -> Result<()> {
+    async fn restore(&mut self) -> Result<bool> {
+        if let Some(sync) = self.sync.as_mut() {
+            let book = &self.book.id;
+            let socket = sync.client.subscribe(Some(book.clone())).await?;
+            let (sessions, highlights) = tokio::try_join!(
+                sync.client.sessions(Some(book), false),
+                sync.client.meta(Some(book), Some("highlight")),
+            )?;
+            let Some(session) = sessions.into_iter().find(|row| row.id == sync.session.id) else {
+                return Ok(false);
+            };
+            sync.session = session;
+            sync.socket = Some(socket);
+            self.position = sync.session.current;
+            self.highlights = highlights;
+        }
+        let screen = Screen::measure()?;
+        if self.screen == screen {
+            self.index = page_for(&self.pages, self.position);
+            self.rendered = None;
+        } else {
+            self.screen = screen;
+            self.reflow();
+        }
+        Ok(true)
+    }
+
+    async fn run(&mut self, terminal: &mut Terminal, input: &mut EventStream) -> Result<Change> {
         self.draw(terminal)?;
         self.publish().await?;
         loop {
             let change = tokio::select! {
                 frame = receive(&mut self.sync) => self.incoming(frame?),
+                () = Overlay::ready(&mut self.overlay) => Change::Paint,
                 received = input.next() => {
-                    let Some(event) = received.transpose()? else { break };
+                    let Some(event) = received.transpose()? else { return Ok(Change::Quit) };
                     self.event(event).await?
                 }
             };
             match change {
-                Change::Quit => break,
+                Change::Quit | Change::Home => return Ok(change),
                 Change::None => {}
                 Change::Paint => self.draw(terminal)?,
                 Change::Page => {
@@ -365,26 +370,13 @@ impl<'a> Reader<'a> {
                 }
             }
         }
-        if let Some(sync) = self.sync.as_mut()
-            && let Some(socket) = sync.socket.as_mut()
-        {
-            socket.close(None).await?;
-        }
-        Ok(())
     }
 
     fn draw(&mut self, terminal: &mut Terminal) -> Result<()> {
-        if self.menu {
+        if let Some(overlay) = self.overlay.as_mut() {
             return Ok(terminal.menu(
                 self.screen,
-                &[
-                    self.book.title.clone(),
-                    "←/→, space or swipe · Turn page".to_owned(),
-                    "+/− or pinch/ctrl-scroll · Zoom".to_owned(),
-                    "Drag to select · H or tap second footer line to save".to_owned(),
-                    "Tap margins · Turn page".to_owned(),
-                    "Esc · Resume reading    Q · Quit".to_owned(),
-                ],
+                &overlay.lines(&self.book, self.position, self.screen),
             )?);
         }
         let page = self.pages.get(self.index).ok_or("Page is out of range")?;
@@ -414,7 +406,7 @@ impl<'a> Reader<'a> {
         let actions = if self.selection.is_some() {
             "H · Save highlight     Esc · Clear selection"
         } else {
-            "←/→ · Page     +/− · Zoom     M · Controls     Q · Quit"
+            "←/→ page · m menu · t TOC · / search · +/- zoom · q quit"
         };
         Ok(terminal.page(self.screen, pixels, image.size(), [&footer, actions])?)
     }
@@ -584,22 +576,73 @@ impl<'a> Reader<'a> {
         }
     }
 
+    fn action(&mut self, action: Action) -> Change {
+        match action {
+            Action::None => Change::None,
+            Action::Paint => Change::Paint,
+            Action::Quit => Change::Quit,
+            Action::Close => {
+                self.overlay = None;
+                Change::Paint
+            }
+            Action::Home => {
+                if let Some(sync) = self.sync.as_mut() {
+                    sync.socket = None;
+                }
+                self.overlay = None;
+                self.selection = None;
+                self.press = None;
+                Change::Home
+            }
+            Action::Toc => {
+                self.overlay = Some(Overlay::toc(&self.book, self.position));
+                Change::Paint
+            }
+            Action::Search => {
+                self.overlay = Some(Overlay::Search(Search::default()));
+                Change::Paint
+            }
+            Action::Jump(position) => {
+                self.overlay = None;
+                self.selection = None;
+                self.press = None;
+                self.position = position;
+                self.index = page_for(&self.pages, position);
+                self.rendered = None;
+                Change::Page
+            }
+        }
+    }
+
     async fn event(&mut self, event: Event) -> Result<Change> {
+        if !matches!(event, Event::Resize(_, _))
+            && let Some(overlay) = self.overlay.as_mut()
+        {
+            let api = self.sync.as_ref().map(|sync| &sync.client);
+            let action = overlay.input(&event, &self.book, api, self.screen);
+            return Ok(self.action(action));
+        }
         Ok(match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 if quit(key.code, key.modifiers) {
                     return Ok(Change::Quit);
                 }
                 match key.code {
-                    KeyCode::Esc | KeyCode::Char('m') => {
+                    KeyCode::Esc => {
                         if self.selection.take().is_some() {
                             Change::Page
                         } else {
-                            self.menu = !self.menu;
+                            self.overlay = Some(Overlay::Menu);
                             Change::Paint
                         }
                     }
-                    _ if self.menu => Change::None,
+                    KeyCode::Char('m') => {
+                        self.overlay = Some(Overlay::Menu);
+                        Change::Paint
+                    }
+                    KeyCode::Char('l') => self.action(Action::Home),
+                    KeyCode::Char('t') => self.action(Action::Toc),
+                    KeyCode::Char('/') => self.action(Action::Search),
                     KeyCode::Left | KeyCode::Up | KeyCode::PageUp => self.turn(false),
                     KeyCode::Right | KeyCode::Down | KeyCode::PageDown | KeyCode::Char(' ') => {
                         self.turn(true)
@@ -637,7 +680,11 @@ impl<'a> Reader<'a> {
                 } else {
                     self.screen = screen;
                     self.reflow();
-                    Change::Page
+                    if self.overlay.is_some() {
+                        Change::Paint
+                    } else {
+                        Change::Page
+                    }
                 }
             }
             Event::Key(_) | Event::FocusGained | Event::FocusLost | Event::Paste(_) => Change::None,
@@ -655,13 +702,6 @@ impl<'a> Reader<'a> {
     }
 
     async fn mouse(&mut self, mouse: MouseEvent) -> Result<Change> {
-        if self.menu {
-            if mouse.kind == MouseEventKind::Up(MouseButton::Left) {
-                self.menu = false;
-                return Ok(Change::Paint);
-            }
-            return Ok(Change::None);
-        }
         Ok(match mouse.kind {
             MouseEventKind::ScrollUp
             | MouseEventKind::ScrollDown
@@ -725,7 +765,7 @@ impl<'a> Reader<'a> {
             if self.selection.is_some() {
                 return self.save().await;
             }
-            self.menu = true;
+            self.overlay = Some(Overlay::Menu);
             return Ok(Change::Paint);
         }
         if col != mouse.column || row != mouse.row {
@@ -759,9 +799,9 @@ impl<'a> Reader<'a> {
     }
 }
 
-async fn receive(sync: &mut Option<Sync<'_>>) -> Result<Option<WebSocketServerFrame>> {
+async fn receive(sync: &mut Option<Sync>) -> Result<Option<WebSocketServerFrame>> {
     match sync.as_mut() {
-        Some(connection) => connection.next().await,
-        None => future::pending().await,
+        Some(connection) => client::receive(&mut connection.socket).await,
+        None => std::future::pending().await,
     }
 }

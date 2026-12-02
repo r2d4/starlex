@@ -4,17 +4,22 @@ use std::{
     time::Duration,
 };
 
-use reqwest::{Method, RequestBuilder, Response, Url};
+use futures_util::{SinkExt, StreamExt};
+use reqwest::{Method, RequestBuilder, Response, StatusCode, Url};
 use serde::{Serialize, de::DeserializeOwned};
 use starlex_api::{
     API_VERSION, EmbeddedServer,
     epub::BookDocument,
     wire::{
         ApiMeta, ApiSession, BookSummary, CreateSessionInput, SessionStatus, UpdateSessionInput,
+        WebSocketClientFrame, WebSocketServerFrame,
     },
 };
 use tokio::net::TcpStream;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::client::IntoClientRequest};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream,
+    tungstenite::{Message, client::IntoClientRequest},
+};
 
 use crate::{Result, runtime::Config};
 
@@ -22,6 +27,7 @@ const VERSION_HEADER: &str = "Starlex-Version";
 
 pub(crate) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+#[derive(Clone)]
 pub(crate) struct Client {
     http: reqwest::Client,
     base: Url,
@@ -210,17 +216,7 @@ impl Client {
 
     pub(crate) async fn open_session(&self, book: &str) -> Result<ApiSession> {
         match self.sessions(Some(book), false).await?.into_iter().next() {
-            Some(session) if session.status == SessionStatus::Active => Ok(session),
-            Some(session) => {
-                self.update(
-                    &session.id,
-                    &UpdateSessionInput {
-                        status: Some(SessionStatus::Active),
-                        ..UpdateSessionInput::default()
-                    },
-                )
-                .await
-            }
+            Some(session) => self.resume(session).await,
             None => {
                 self.write(
                     Method::POST,
@@ -236,6 +232,31 @@ impl Client {
                 .await
             }
         }
+    }
+
+    pub(crate) async fn resume(&self, session: ApiSession) -> Result<ApiSession> {
+        if session.status == SessionStatus::Active {
+            return Ok(session);
+        }
+        self.update(
+            &session.id,
+            &UpdateSessionInput {
+                status: Some(SessionStatus::Active),
+                ..UpdateSessionInput::default()
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn cover(&self, id: &str) -> Result<Option<Vec<u8>>> {
+        let response = self
+            .request(Method::GET, &["books", id, "cover"])?
+            .send()
+            .await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        Ok(Some(checked(response).await?.bytes().await?.to_vec()))
     }
 
     pub(crate) async fn update(&self, id: &str, update: &UpdateSessionInput) -> Result<ApiSession> {
@@ -263,7 +284,7 @@ impl Client {
             .to_vec())
     }
 
-    pub(crate) async fn socket(&self) -> Result<Socket> {
+    pub(crate) async fn subscribe(&self, book_id: Option<String>) -> Result<Socket> {
         let mut url = self.url(&["ws"])?;
         let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
         url.set_scheme(scheme)
@@ -278,11 +299,15 @@ impl Client {
                 .headers_mut()
                 .insert("Authorization", format!("Bearer {token}").parse()?);
         }
-        let (socket, _) = tokio::time::timeout(
+        let (mut socket, _) = tokio::time::timeout(
             Duration::from_secs(5),
             tokio_tungstenite::connect_async(request),
         )
         .await??;
+        let subscription = WebSocketClientFrame::Subscribe { book_id };
+        socket
+            .send(Message::Text(serde_json::to_string(&subscription)?.into()))
+            .await?;
         Ok(socket)
     }
 }
@@ -299,4 +324,22 @@ pub(crate) async fn checked(response: Response) -> Result<Response> {
 
 async fn decode<T: DeserializeOwned>(request: RequestBuilder) -> Result<T> {
     Ok(checked(request.send().await?).await?.json().await?)
+}
+
+pub(crate) async fn receive(socket: &mut Option<Socket>) -> Result<Option<WebSocketServerFrame>> {
+    let Some(connection) = socket.as_mut() else {
+        return std::future::pending().await;
+    };
+    match connection.next().await.transpose()? {
+        Some(Message::Text(text)) => Ok(Some(serde_json::from_str(&text)?)),
+        None | Some(Message::Close(_)) => {
+            *socket = None;
+            Ok(None)
+        }
+        Some(Message::Ping(_)) => {
+            connection.flush().await?;
+            Ok(None)
+        }
+        Some(Message::Pong(_) | Message::Binary(_) | Message::Frame(_)) => Ok(None),
+    }
 }

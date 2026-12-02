@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use crossterm::{
     cursor::{Hide, Show},
-    event::{DisableMouseCapture, EnableMouseCapture},
+    event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture},
     execute,
     terminal::{self, DisableLineWrap, EnableLineWrap, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -75,6 +75,35 @@ impl Screen {
         }
     }
 
+    pub(crate) fn cover_cells(self, columns: u16, rows: u16) -> (u16, u16) {
+        let cell_width = self
+            .pixel_width
+            .checked_div(u32::from(self.columns))
+            .unwrap_or(9)
+            .max(1);
+        let cell_height = self
+            .pixel_height
+            .checked_div(u32::from(self.rows))
+            .unwrap_or(18)
+            .max(1);
+        let width = u32::from(columns.min(32)).saturating_mul(cell_width).min(
+            u32::from(rows)
+                .saturating_mul(cell_height)
+                .saturating_mul(2)
+                .checked_div(3)
+                .unwrap_or_default(),
+        );
+        let height = width.saturating_mul(3).checked_div(2).unwrap_or_default();
+        (
+            u16::try_from(width.checked_div(cell_width).unwrap_or_default())
+                .unwrap_or(1)
+                .max(1),
+            u16::try_from(height.checked_div(cell_height).unwrap_or_default())
+                .unwrap_or(1)
+                .max(1),
+        )
+    }
+
     pub(crate) fn pointer(self, column: u16, row: u16) -> (f32, f32) {
         use crate::typeset::pixels;
         let geometry = self.geometry();
@@ -85,11 +114,36 @@ impl Screen {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Placement {
+    pub(crate) column: u16,
+    pub(crate) row: u16,
+    pub(crate) columns: u16,
+    pub(crate) rows: u16,
+}
+
+pub(crate) struct Bitmap {
+    encoded: String,
+    size: (u32, u32),
+}
+
+impl Bitmap {
+    pub(crate) fn encode(pixels: &[u8], size: (u32, u32)) -> io::Result<Self> {
+        let mut compressed = ZlibEncoder::new(Vec::new(), Compression::fast());
+        compressed.write_all(pixels)?;
+        Ok(Self {
+            encoded: STANDARD.encode(compressed.finish()?),
+            size,
+        })
+    }
+}
+
 pub(crate) struct Terminal {
     out: io::BufWriter<io::Stdout>,
     image: Option<u8>,
     footer: Option<(Screen, [String; 2])>,
-    menu_visible: bool,
+    text: Option<(Screen, Vec<String>)>,
+    cover: Option<(u64, Placement)>,
 }
 
 impl Terminal {
@@ -99,14 +153,16 @@ impl Terminal {
             out: io::BufWriter::new(io::stdout()),
             image: None,
             footer: None,
-            menu_visible: false,
+            text: None,
+            cover: None,
         };
         execute!(
             term.out,
             EnterAlternateScreen,
             DisableLineWrap,
             Hide,
-            EnableMouseCapture
+            EnableMouseCapture,
+            EnableBracketedPaste
         )?;
         Ok(term)
     }
@@ -153,42 +209,23 @@ impl Terminal {
         size: (u32, u32),
         footer: [&str; 2],
     ) -> io::Result<()> {
-        let mut compressed = ZlibEncoder::new(Vec::new(), Compression::fast());
-        compressed.write_all(pixels)?;
-        let encoded = STANDARD.encode(compressed.finish()?);
-        let id = if self.image == Some(1) { 2 } else { 1 };
+        let encoded = Bitmap::encode(pixels, size)?;
         self.synchronized(|term| {
-            if term.menu_visible {
+            if term.text.take().is_some() {
                 for row in 0..screen.page_rows() {
                     term.line(row, screen.columns, "")?;
                 }
-                term.menu_visible = false;
             }
-            let chunks = encoded.as_bytes().chunks(4096);
-            let count = chunks.len();
-            for (index, chunk) in chunks.enumerate() {
-                let more = u8::from(index.saturating_add(1) < count);
-                if index == 0 {
-                    write!(
-                        term.out,
-                        "\x1b_Ga=t,t=d,f=32,o=z,s={},v={},i={id},q=2,m={more};",
-                        size.0, size.1
-                    )?;
-                } else {
-                    write!(term.out, "\x1b_Gm={more};")?;
-                }
-                term.out.write_all(chunk)?;
-                term.out.write_all(b"\x1b\\")?;
-            }
-            write!(
-                term.out,
-                "\x1b[1;1H\x1b_Ga=p,i={id},q=2,C=1,c={},r={}\x1b\\",
-                screen.columns,
-                screen.page_rows()
+            term.place(
+                &encoded,
+                Placement {
+                    column: 0,
+                    row: 0,
+                    columns: screen.columns,
+                    rows: screen.page_rows(),
+                },
             )?;
-            if let Some(previous) = term.image.replace(id) {
-                term.delete(previous)?;
-            }
+            term.cover = None;
             if term.footer.as_ref().is_none_or(|&(previous, ref lines)| {
                 previous != screen || lines.each_ref().map(String::as_str) != footer
             }) {
@@ -201,22 +238,81 @@ impl Terminal {
         })
     }
 
-    pub(crate) fn menu(&mut self, screen: Screen, rows: &[String]) -> io::Result<()> {
-        self.footer = None;
-        self.menu_visible = true;
-        self.synchronized(|term| {
-            if let Some(id) = term.image.take() {
-                term.delete(id)?;
-            }
-            for row in 0..screen.rows {
-                term.line(
-                    row,
-                    screen.columns,
-                    rows.get(usize::from(row)).map_or("", String::as_str),
+    fn place(&mut self, bitmap: &Bitmap, placement: Placement) -> io::Result<()> {
+        let id = if self.image == Some(1) { 2 } else { 1 };
+        let chunks = bitmap.encoded.as_bytes().chunks(4096);
+        let count = chunks.len();
+        let (width, height) = bitmap.size;
+        for (index, chunk) in chunks.enumerate() {
+            let more = u8::from(index.saturating_add(1) < count);
+            if index == 0 {
+                write!(
+                    self.out,
+                    "\x1b_Ga=t,t=d,f=32,o=z,s={width},v={height},i={id},q=2,m={more};"
                 )?;
+            } else {
+                write!(self.out, "\x1b_Gm={more};")?;
+            }
+            self.out.write_all(chunk)?;
+            self.out.write_all(b"\x1b\\")?;
+        }
+        write!(
+            self.out,
+            "\x1b[{};{}H\x1b_Ga=p,i={id},q=2,C=1,c={},r={}\x1b\\",
+            u32::from(placement.row).saturating_add(1),
+            u32::from(placement.column).saturating_add(1),
+            placement.columns,
+            placement.rows
+        )?;
+        if let Some(previous) = self.image.replace(id) {
+            self.delete(previous)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn home_view(
+        &mut self,
+        screen: Screen,
+        rows: &[String],
+        cover: Option<(&Bitmap, Placement, u64)>,
+    ) -> io::Result<()> {
+        self.footer = None;
+        self.synchronized(|term| {
+            term.text_frame(screen, rows)?;
+            if let Some((bitmap, placement, serial)) = cover {
+                if term.cover != Some((serial, placement)) {
+                    term.place(bitmap, placement)?;
+                    term.cover = Some((serial, placement));
+                }
+            } else {
+                term.cover = None;
+                if let Some(id) = term.image.take() {
+                    term.delete(id)?;
+                }
             }
             Ok(())
         })
+    }
+
+    fn text_frame(&mut self, screen: Screen, rows: &[String]) -> io::Result<()> {
+        let previous = self.text.take();
+        let comparable = previous.as_ref().filter(|frame| frame.0 == screen);
+        for row in 0..screen.rows {
+            let index = usize::from(row);
+            let line = rows.get(index).map_or("", String::as_str);
+            if comparable.is_none_or(|frame| frame.1.get(index).map_or("", String::as_str) != line)
+            {
+                self.line(row, screen.columns, line)?;
+            }
+        }
+        let mut lines = previous.map_or_else(Vec::new, |(_, lines)| lines);
+        rows.clone_into(&mut lines);
+        self.text = Some((screen, lines));
+        Ok(())
+    }
+
+    pub(crate) fn menu(&mut self, screen: Screen, rows: &[String]) -> io::Result<()> {
+        self.home_view(screen, rows, None)
     }
 }
 
@@ -227,6 +323,7 @@ impl Drop for Terminal {
         }
         drop(execute!(
             self.out,
+            DisableBracketedPaste,
             DisableMouseCapture,
             Show,
             EnableLineWrap,
