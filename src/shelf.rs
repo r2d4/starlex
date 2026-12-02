@@ -13,12 +13,12 @@ use crate::{
     typeset::{Fonts, Geometry, pixels},
 };
 
-const PAPER: Rgba<u8> = Rgba([250, 247, 240, 255]);
-const CARD: Rgba<u8> = Rgba([243, 238, 227, 255]);
-const BORDER: Rgba<u8> = Rgba([227, 218, 204, 255]);
-const INK: Rgba<u8> = Rgba([31, 28, 24, 255]);
-const MUTED: Rgba<u8> = Rgba([117, 106, 91, 255]);
-const ACCENT: Rgba<u8> = Rgba([140, 62, 36, 255]);
+pub(crate) const PAPER: Rgba<u8> = Rgba([250, 247, 240, 255]);
+pub(crate) const CARD: Rgba<u8> = Rgba([243, 238, 227, 255]);
+pub(crate) const BORDER: Rgba<u8> = Rgba([227, 218, 204, 255]);
+pub(crate) const INK: Rgba<u8> = Rgba([31, 28, 24, 255]);
+pub(crate) const MUTED: Rgba<u8> = Rgba([117, 106, 91, 255]);
+pub(crate) const ACCENT: Rgba<u8> = Rgba([140, 62, 36, 255]);
 const TRACK: Rgba<u8> = Rgba([229, 221, 208, 255]);
 const SEARCH: Rgba<u8> = Rgba([244, 239, 229, 255]);
 const GOLD: Rgba<u8> = Rgba([231, 207, 160, 255]);
@@ -46,15 +46,15 @@ struct HitRect {
 }
 
 #[derive(Clone, Copy)]
-struct Rect {
-    x: u32,
-    y: u32,
-    w: u32,
-    h: u32,
+pub(crate) struct Rect {
+    pub(crate) x: u32,
+    pub(crate) y: u32,
+    pub(crate) w: u32,
+    pub(crate) h: u32,
 }
 
 impl Rect {
-    const fn new(x: u32, y: u32, w: u32, h: u32) -> Self {
+    pub(crate) const fn new(x: u32, y: u32, w: u32, h: u32) -> Self {
         Self { x, y, w, h }
     }
 
@@ -67,7 +67,7 @@ impl Rect {
         )
     }
 
-    fn contains(self, (x, y): (f32, f32)) -> bool {
+    pub(crate) fn contains(self, (x, y): (f32, f32)) -> bool {
         x >= pixels(self.x)
             && x < pixels(self.x.saturating_add(self.w))
             && y >= pixels(self.y)
@@ -287,7 +287,7 @@ pub(crate) struct Shelf<'a> {
     pub(crate) editing: bool,
 }
 
-struct Painter<'a> {
+pub(crate) struct Painter<'a> {
     fonts: &'a Fonts,
     covers: &'a Covers,
     frame: Frame,
@@ -296,14 +296,7 @@ struct Painter<'a> {
 impl Shelf<'_> {
     pub(crate) fn paint(&self, layout: Layout, fonts: &Fonts, covers: &Covers) -> Frame {
         let b = layout.bounds;
-        let mut painter = Painter {
-            fonts,
-            covers,
-            frame: Frame {
-                canvas: RgbaImage::from_pixel(b.geometry.width, b.geometry.height, PAPER),
-                hits: Vec::new(),
-            },
-        };
+        let mut painter = Painter::new(b.geometry, fonts, covers);
         painter.header(b, self);
         if !self.sessions.is_empty() {
             painter.sessions(layout, self);
@@ -327,6 +320,23 @@ impl Shelf<'_> {
                     .map(|(slot, book)| (book.id.as_str(), slot < layout.page())),
             )
             .collect()
+    }
+}
+
+impl<'a> Painter<'a> {
+    pub(crate) fn new(geometry: Geometry, fonts: &'a Fonts, covers: &'a Covers) -> Self {
+        Self {
+            fonts,
+            covers,
+            frame: Frame {
+                canvas: RgbaImage::from_pixel(geometry.width, geometry.height, PAPER),
+                hits: Vec::new(),
+            },
+        }
+    }
+
+    pub(crate) fn finish(self) -> RgbaImage {
+        self.frame.canvas
     }
 }
 
@@ -655,7 +665,14 @@ impl Painter<'_> {
         rounded(&mut self.frame.canvas, Rect { w, ..rect }, 2, ACCENT);
     }
 
-    fn panel(&mut self, rect: Rect, radius: u32, stroke: u32, border: Rgba<u8>, fill: Rgba<u8>) {
+    pub(crate) fn panel(
+        &mut self,
+        rect: Rect,
+        radius: u32,
+        stroke: u32,
+        border: Rgba<u8>,
+        fill: Rgba<u8>,
+    ) {
         rounded(&mut self.frame.canvas, rect, radius, border);
         rounded(
             &mut self.frame.canvas,
@@ -667,7 +684,14 @@ impl Painter<'_> {
 }
 
 impl Painter<'_> {
-    fn cover(&mut self, rect: Rect, id: &str, title: &str, author: &str, selected: bool) {
+    pub(crate) fn cover(
+        &mut self,
+        rect: Rect,
+        id: &str,
+        title: &str,
+        author: &str,
+        selected: bool,
+    ) {
         for spread in (1..=5_u32).rev() {
             let alpha =
                 240_u8.saturating_sub(u8::try_from(spread.saturating_mul(4)).unwrap_or_default());
@@ -758,7 +782,14 @@ impl Painter<'_> {
         self.text(author_rect, author, size * 0.72, GOLD, Lettering::Centered);
     }
 
-    fn text(&mut self, rect: Rect, text: &str, size: f32, ink: Rgba<u8>, style: Lettering) -> u32 {
+    pub(crate) fn text(
+        &mut self,
+        rect: Rect,
+        text: &str,
+        size: f32,
+        ink: Rgba<u8>,
+        style: Lettering,
+    ) -> u32 {
         let Some(font) = self
             .fonts
             .fallback(2_usize.saturating_mul(usize::from(matches!(
@@ -777,11 +808,15 @@ impl Painter<'_> {
             if offset.saturating_add(size.ceil().to_u32().unwrap_or_default()) > rect.h {
                 break;
             }
-            let centered = matches!(style, Lettering::Cloth | Lettering::Centered);
-            let align = if centered {
-                ((pixels(rect.w) - width) * 0.5).max(0.0)
-            } else {
-                0.0
+            let slack = (pixels(rect.w) - width).max(0.0);
+            let align = match style {
+                Lettering::Cloth | Lettering::Centered => slack * 0.5,
+                Lettering::Right => slack,
+                Lettering::Body
+                | Lettering::Bold
+                | Lettering::Title
+                | Lettering::Tracked
+                | Lettering::Query => 0.0,
             };
             let origin = (
                 pixels(rect.x) + align,
@@ -802,7 +837,7 @@ impl Painter<'_> {
 }
 
 #[derive(Clone, Copy)]
-enum Lettering {
+pub(crate) enum Lettering {
     Body,
     Bold,
     Title,
@@ -810,15 +845,20 @@ enum Lettering {
     Cloth,
     Centered,
     Query,
+    Right,
 }
 
 impl Lettering {
     const fn tracking(self) -> f32 {
         match self {
             Self::Tracked => 2.5,
-            Self::Body | Self::Bold | Self::Title | Self::Cloth | Self::Centered | Self::Query => {
-                0.0
-            }
+            Self::Body
+            | Self::Bold
+            | Self::Title
+            | Self::Cloth
+            | Self::Centered
+            | Self::Query
+            | Self::Right => 0.0,
         }
     }
 
@@ -826,7 +866,12 @@ impl Lettering {
         match self {
             Self::Cloth => 3,
             Self::Title => 2,
-            Self::Body | Self::Bold | Self::Tracked | Self::Centered | Self::Query => 1,
+            Self::Body
+            | Self::Bold
+            | Self::Tracked
+            | Self::Centered
+            | Self::Query
+            | Self::Right => 1,
         }
     }
 }

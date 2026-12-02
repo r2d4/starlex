@@ -11,6 +11,7 @@ use crate::{
     Result,
     client::{self, Client},
     covers::Covers,
+    footer::{self, Shortcuts},
     kitty::{Screen, Terminal},
     shelf::{Focus, Frame, Hit, Layout, Shelf},
     typeset::Fonts,
@@ -569,6 +570,50 @@ impl Home {
         })
     }
 
+    fn shortcuts(&self, view: View) -> Shortcuts {
+        let mut bar = Shortcuts::default();
+        if self.editing {
+            bar.add("[type] Filter", &[KeyCode::Char('/')]);
+        }
+        bar.add(
+            "[↑↓←→] Move",
+            &[KeyCode::Up, KeyCode::Down, KeyCode::Left, KeyCode::Right],
+        );
+        bar.add("[enter] Open", &[KeyCode::Enter]);
+        if self.editing {
+            bar.add("[esc] Clear", &[KeyCode::Esc]);
+        } else {
+            bar.add("[/] Search", &[KeyCode::Char('/')]);
+            bar.add("[x] Remove", &[KeyCode::Char('x')]);
+            bar.add("[r] Refresh", &[KeyCode::Char('r')]);
+            bar.add(
+                if view.can_return {
+                    "[esc] Back"
+                } else {
+                    "[esc] Quit"
+                },
+                &[KeyCode::Esc],
+            );
+            bar.add("[q] Quit", &[KeyCode::Char('q')]);
+        }
+        bar
+    }
+
+    fn shortcut_event(&self, view: View, event: Event) -> Event {
+        if let Event::Mouse(mouse) = event
+            && let Some(code) = self.shortcuts(view).hit(view.screen, mouse)
+        {
+            let key = if self.editing && code == KeyCode::Char('/') {
+                KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL)
+            } else {
+                KeyEvent::new(code, KeyModifiers::NONE)
+            };
+            Event::Key(key)
+        } else {
+            event
+        }
+    }
+
     fn draw(
         &mut self,
         client: &Client,
@@ -582,24 +627,23 @@ impl Home {
             covers.prioritize(client, &shelf.cover_ids(view.layout));
             shelf.paint(view.layout, fonts, covers)
         });
-        let back = if self.editing {
-            "Esc clear search"
-        } else if view.can_return {
-            "Esc return to book"
+        let title = if self.notice.is_empty() {
+            "Starlex"
         } else {
-            "Esc quit"
+            self.notice.trim()
         };
-        let actions = format!("  / Search  ·  x Delete session  ·  r Refresh  ·  {back}");
-        let help = if self.notice.is_empty() {
-            actions.as_str()
-        } else {
-            &self.notice
-        };
+        let counts = format!(
+            "{} sessions · {} books",
+            self.filtered_sessions.len(),
+            self.filtered_books.len()
+        );
+        let status = footer::status(view.screen, title, &counts, false);
+        let bar = self.shortcuts(view);
         terminal.page(
             view.screen,
             frame.canvas.as_raw(),
             frame.canvas.dimensions(),
-            ["  ← ↑ ↓ → Move  ·  Enter Open  ·  PgUp/PgDn Browse", help],
+            [&status, &bar.text(view.screen)],
         )?;
         Ok(frame)
     }
@@ -732,7 +776,8 @@ pub(crate) async fn run(
     loop {
         let repaint = tokio::select! {
             received = keys.next() => {
-                let Some(event) = received.transpose()? else { return Ok(Destination::Quit) };
+                let Some(raw) = received.transpose()? else { return Ok(Destination::Quit) };
+                let event = state.shortcut_event(view, raw);
                 if !handles_input(&event) {
                     continue;
                 }

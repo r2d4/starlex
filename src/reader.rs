@@ -6,7 +6,7 @@ use std::{
 };
 
 use crossterm::event::{
-    Event, EventStream, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
     MouseEventKind,
 };
 use futures_util::StreamExt;
@@ -25,11 +25,13 @@ use crate::{
     Result,
     client::{self, Client, Socket},
     covers::Covers,
+    footer::{self, Shortcuts},
     home::{self, Destination},
     kitty::{Screen, Terminal},
-    overlay::{Action, Overlay, Search},
     render::{Rasterizer, RenderedPage, WordRange, anchor},
     runtime::Config,
+    search::{self, Search},
+    toc::{self, Toc},
     typeset::{self, Fonts, Images, Item, Page},
 };
 
@@ -204,11 +206,6 @@ fn image_paths(book: &BookDocument) -> BTreeSet<&str> {
         .collect()
 }
 
-fn quit(key: KeyCode, modifiers: KeyModifiers) -> bool {
-    key == KeyCode::Char('q')
-        || (key == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL))
-}
-
 pub(crate) fn progress(index: usize, total: usize) -> f64 {
     index.to_f64().unwrap_or_default() / total.max(1).to_f64().unwrap_or(f64::MAX)
 }
@@ -228,7 +225,7 @@ fn page_position(page: &Page) -> WordId {
         })
 }
 
-fn page_for(pages: &[Page], position: WordId) -> usize {
+pub(crate) fn page_for(pages: &[Page], position: WordId) -> usize {
     pages
         .iter()
         .enumerate()
@@ -261,13 +258,17 @@ struct Reader {
     position: WordId,
     last_scroll: Option<Instant>,
     points: f32,
-    overlay: Option<Overlay>,
+    toc: Option<Toc>,
+    search: Option<Search>,
+    search_highlight: Option<WordRange>,
+    covers: Covers,
 }
 
 #[derive(PartialEq, Eq)]
 enum Change {
     None,
     Paint,
+    Footer,
     Page,
     Quit,
     Home,
@@ -317,7 +318,10 @@ impl Reader {
             position,
             last_scroll: None,
             points,
-            overlay: None,
+            toc: None,
+            search: None,
+            search_highlight: None,
+            covers: Covers::default(),
         })
     }
 
@@ -354,7 +358,10 @@ impl Reader {
         loop {
             let change = tokio::select! {
                 frame = receive(&mut self.sync) => self.incoming(frame?),
-                () = Overlay::ready(&mut self.overlay) => Change::Paint,
+                () = Search::ready(&mut self.search, &self.book) => self.first_match(),
+                changed = self.covers.ready() => {
+                    if changed && self.toc.is_some() { Change::Paint } else { Change::None }
+                }
                 received = input.next() => {
                     let Some(event) = received.transpose()? else { return Ok(Change::Quit) };
                     self.event(event).await?
@@ -364,6 +371,7 @@ impl Reader {
                 Change::Quit | Change::Home => return Ok(change),
                 Change::None => {}
                 Change::Paint => self.draw(terminal)?,
+                Change::Footer => self.draw_footer(terminal)?,
                 Change::Page => {
                     self.draw(terminal)?;
                     self.publish().await?;
@@ -373,11 +381,20 @@ impl Reader {
     }
 
     fn draw(&mut self, terminal: &mut Terminal) -> Result<()> {
-        if let Some(overlay) = self.overlay.as_mut() {
-            return Ok(terminal.menu(
+        let (status, bar) = self.footer();
+        let actions = bar.text(self.screen);
+        let lines = [status.as_str(), actions.as_str()];
+        if let Some(toc) = self.toc.as_mut() {
+            let canvas = toc.paint(
+                &self.book,
+                self.position,
+                &self.pages,
                 self.screen,
-                &overlay.lines(&self.book, self.position, self.screen),
-            )?);
+                &self.fonts,
+                &self.covers,
+            );
+            terminal.page(self.screen, canvas.as_raw(), canvas.dimensions(), lines)?;
+            return Ok(());
         }
         let page = self.pages.get(self.index).ok_or("Page is out of range")?;
         let image = self.rendered.get_or_insert_with(|| {
@@ -393,22 +410,69 @@ impl Reader {
                     .map(|(start, end)| ordered(start, end))
             })
             .collect();
-        let tint = image.tinted(&saved, self.selection);
+        let tint = image.tinted(&saved, self.selection.or(self.search_highlight));
         let pixels = tint
             .as_ref()
             .map_or_else(|| image.rgba(), |canvas| canvas.as_raw().as_slice());
-        let footer = format!(
-            "{}  •  {} / {}",
-            self.book.title,
-            self.index.saturating_add(1),
-            self.pages.len()
-        );
-        let actions = if self.selection.is_some() {
-            "H · Save highlight     Esc · Clear selection"
+        Ok(terminal.page(self.screen, pixels, image.size(), lines)?)
+    }
+
+    fn draw_footer(&self, terminal: &mut Terminal) -> Result<()> {
+        let (status, bar) = self.footer();
+        Ok(terminal.footer(self.screen, [&status, &bar.text(self.screen)])?)
+    }
+
+    fn shortcuts(&self) -> Shortcuts {
+        if self.toc.is_some() {
+            return Toc::shortcuts();
+        }
+        if self.search.is_some() {
+            return Search::shortcuts();
+        }
+        if self.selection.is_some() {
+            return footer::shortcuts(&[
+                ("[h] Save Highlight", KeyCode::Char('h')),
+                ("[esc] Clear Selection", KeyCode::Esc),
+            ]);
+        }
+        let mut bar = footer::shortcuts(&[
+            ("[t] Table of Contents", KeyCode::Char('t')),
+            ("[/] Search", KeyCode::Char('/')),
+        ]);
+        bar.add("[+/-] Zoom", &[KeyCode::Char('+'), KeyCode::Char('-')]);
+        bar.add("[esc] Home", &[KeyCode::Esc]);
+        bar.add("[q] Quit", &[KeyCode::Char('q')]);
+        bar
+    }
+
+    fn footer(&self) -> (String, Shortcuts) {
+        let (left, right) = if self.toc.is_some() {
+            (
+                format!("Table of Contents · {}", self.book.title),
+                format!("{} chapters", self.book.chapters.len()),
+            )
+        } else if let Some(search) = self.search.as_ref() {
+            search.status()
         } else {
-            "←/→ page · m menu · t TOC · / search · +/- zoom · q quit"
+            let chapter = self
+                .pages
+                .get(self.index)
+                .and_then(|page| self.book.chapters.get(page.chapter))
+                .map_or("", |chapter| chapter.title.as_str());
+            let percent = progress(self.index, self.pages.len().saturating_sub(1)) * 100.0;
+            (
+                format!("{} · {chapter}", self.book.title),
+                format!(
+                    "Page {} / {} · {percent:.0}%",
+                    self.index.saturating_add(1),
+                    self.pages.len()
+                ),
+            )
         };
-        Ok(terminal.page(self.screen, pixels, image.size(), [&footer, actions])?)
+        (
+            footer::status(self.screen, &left, &right, self.search.is_some()),
+            self.shortcuts(),
+        )
     }
 
     async fn publish(&mut self) -> Result<()> {
@@ -542,6 +606,7 @@ impl Reader {
                 {
                     return Change::None;
                 }
+                let position_changed = self.position != session.current;
                 self.position = session.current;
                 let index = page_for(&self.pages, session.current);
                 sync.session = session;
@@ -551,7 +616,11 @@ impl Reader {
                     self.rendered = None;
                     return Change::Paint;
                 }
-                Change::None
+                if position_changed && self.toc.is_some() {
+                    Change::Paint
+                } else {
+                    Change::None
+                }
             }
             Some(WebSocketServerFrame::SessionDeleted { id })
                 if self.sync.as_ref().is_some_and(|sync| sync.session.id == id) =>
@@ -576,118 +645,198 @@ impl Reader {
         }
     }
 
-    fn action(&mut self, action: Action) -> Change {
+    fn home(&mut self) -> Change {
+        if let Some(sync) = self.sync.as_mut() {
+            sync.socket = None;
+        }
+        self.toc = None;
+        self.search = None;
+        self.search_highlight = None;
+        self.selection = None;
+        self.press = None;
+        Change::Home
+    }
+
+    fn jump(&mut self, position: WordId) -> Change {
+        self.selection = None;
+        self.press = None;
+        self.position = position;
+        let index = page_for(&self.pages, position);
+        if self.index != index {
+            self.index = index;
+            self.rendered = None;
+        }
+        Change::Page
+    }
+
+    fn first_match(&mut self) -> Change {
+        let range = self
+            .search
+            .as_mut()
+            .and_then(|search| search.first(self.position));
+        self.show_match(range)
+    }
+
+    fn show_match(&mut self, range: Option<WordRange>) -> Change {
+        if let Some((start, _)) = range {
+            self.search_highlight = range;
+            self.jump(start)
+        } else {
+            Change::Footer
+        }
+    }
+
+    fn search_input(&mut self, action: search::Input) -> Change {
         match action {
-            Action::None => Change::None,
-            Action::Paint => Change::Paint,
-            Action::Quit => Change::Quit,
-            Action::Close => {
-                self.overlay = None;
-                Change::Paint
-            }
-            Action::Home => {
-                if let Some(sync) = self.sync.as_mut() {
-                    sync.socket = None;
+            search::Input::None => Change::None,
+            search::Input::Close => {
+                self.search = None;
+                if self.search_highlight.take().is_some() {
+                    Change::Paint
+                } else {
+                    Change::Footer
                 }
-                self.overlay = None;
-                self.selection = None;
-                self.press = None;
-                Change::Home
             }
-            Action::Toc => {
-                self.overlay = Some(Overlay::toc(&self.book, self.position));
-                Change::Paint
+            search::Input::Edit => {
+                if let Some(search) = self.search.as_mut() {
+                    search.edit(&self.book, self.sync.as_ref().map(|sync| &sync.client));
+                }
+                if self.search_highlight.take().is_some() {
+                    Change::Paint
+                } else {
+                    Change::Footer
+                }
             }
-            Action::Search => {
-                self.overlay = Some(Overlay::Search(Search::default()));
-                Change::Paint
-            }
-            Action::Jump(position) => {
-                self.overlay = None;
-                self.selection = None;
-                self.press = None;
-                self.position = position;
-                self.index = page_for(&self.pages, position);
-                self.rendered = None;
-                Change::Page
+            search::Input::Step(forward) => {
+                let range = self.search.as_mut().and_then(|search| search.step(forward));
+                self.show_match(range)
             }
         }
     }
 
-    async fn event(&mut self, event: Event) -> Result<Change> {
-        if !matches!(event, Event::Resize(_, _))
-            && let Some(overlay) = self.overlay.as_mut()
-        {
-            let api = self.sync.as_ref().map(|sync| &sync.client);
-            let action = overlay.input(&event, &self.book, api, self.screen);
-            return Ok(self.action(action));
+    fn toc_input(&mut self, action: toc::Input) -> Change {
+        match action {
+            toc::Input::None => Change::None,
+            toc::Input::Move(index) => {
+                if let Some(toc) = self.toc.as_mut() {
+                    toc.select(index);
+                }
+                Change::Paint
+            }
+            toc::Input::Jump(position) => {
+                self.toc = None;
+                self.jump(position)
+            }
+            toc::Input::Close => {
+                self.toc = None;
+                Change::Paint
+            }
+            toc::Input::Home => self.home(),
+            toc::Input::Quit => Change::Quit,
         }
-        Ok(match event {
-            Event::Key(key) if key.kind != KeyEventKind::Release => {
-                if quit(key.code, key.modifiers) {
-                    return Ok(Change::Quit);
-                }
-                match key.code {
-                    KeyCode::Esc => {
-                        if self.selection.take().is_some() {
-                            Change::Page
-                        } else {
-                            self.overlay = Some(Overlay::Menu);
-                            Change::Paint
-                        }
-                    }
-                    KeyCode::Char('m') => {
-                        self.overlay = Some(Overlay::Menu);
-                        Change::Paint
-                    }
-                    KeyCode::Char('l') => self.action(Action::Home),
-                    KeyCode::Char('t') => self.action(Action::Toc),
-                    KeyCode::Char('/') => self.action(Action::Search),
-                    KeyCode::Left | KeyCode::Up | KeyCode::PageUp => self.turn(false),
-                    KeyCode::Right | KeyCode::Down | KeyCode::PageDown | KeyCode::Char(' ') => {
-                        self.turn(true)
-                    }
-                    KeyCode::Char('+' | '=') => self.zoom(true),
-                    KeyCode::Char('-') => self.zoom(false),
-                    KeyCode::Char('h') => self.save().await?,
-                    KeyCode::Backspace
-                    | KeyCode::Home
-                    | KeyCode::End
-                    | KeyCode::Tab
-                    | KeyCode::BackTab
-                    | KeyCode::Delete
-                    | KeyCode::Insert
-                    | KeyCode::F(_)
-                    | KeyCode::Char(_)
-                    | KeyCode::Null
-                    | KeyCode::CapsLock
-                    | KeyCode::ScrollLock
-                    | KeyCode::NumLock
-                    | KeyCode::PrintScreen
-                    | KeyCode::Pause
-                    | KeyCode::Menu
-                    | KeyCode::KeypadBegin
-                    | KeyCode::Media(_)
-                    | KeyCode::Modifier(_)
-                    | KeyCode::Enter => Change::None,
-                }
+    }
+
+    async fn event(&mut self, received: Event) -> Result<Change> {
+        let event = if let Event::Mouse(mouse) = received
+            && let Some(code) = self.shortcuts().hit(self.screen, mouse)
+        {
+            self.press = None;
+            Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+        } else {
+            received
+        };
+        if let Event::Resize(_, _) = event {
+            let screen = Screen::measure()?;
+            if self.screen == screen {
+                return Ok(Change::None);
             }
-            Event::Mouse(mouse) => return self.mouse(mouse).await,
-            Event::Resize(_, _) => {
-                let screen = Screen::measure()?;
-                if self.screen == screen {
-                    Change::None
+            self.screen = screen;
+            self.reflow();
+            return Ok(if self.toc.is_some() {
+                Change::Paint
+            } else {
+                Change::Page
+            });
+        }
+        if let Event::Key(key) = event
+            && key.kind != KeyEventKind::Release
+            && key.code == KeyCode::Char('c')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+        {
+            return Ok(Change::Quit);
+        }
+        if let Some(search) = self.search.as_mut() {
+            let action = search.input(&event);
+            return Ok(self.search_input(action));
+        }
+        if let Some(toc) = self.toc.as_ref() {
+            let action = toc.input(&event, &self.book, self.screen);
+            return Ok(self.toc_input(action));
+        }
+        match event {
+            Event::Key(key) if key.kind != KeyEventKind::Release => self.key(key.code).await,
+            Event::Mouse(mouse) => Ok(self.mouse(mouse)),
+            Event::Resize(_, _)
+            | Event::Key(_)
+            | Event::FocusGained
+            | Event::FocusLost
+            | Event::Paste(_) => Ok(Change::None),
+        }
+    }
+
+    async fn key(&mut self, code: KeyCode) -> Result<Change> {
+        Ok(match code {
+            KeyCode::Esc if self.selection.take().is_some() => {
+                self.press = None;
+                Change::Page
+            }
+            KeyCode::Esc | KeyCode::Char('H' | 'l') => self.home(),
+            KeyCode::Char('q') => Change::Quit,
+            KeyCode::Char('t') => {
+                self.toc = Some(Toc::new(&self.book, self.position));
+                self.press = None;
+                if let Some(sync) = self.sync.as_ref() {
+                    self.covers
+                        .prioritize(&sync.client, &[(&self.book.id, true)]);
+                }
+                Change::Paint
+            }
+            KeyCode::Char('/') => {
+                self.search = Some(Search::default());
+                self.press = None;
+                if self.selection.take().is_some() {
+                    Change::Page
                 } else {
-                    self.screen = screen;
-                    self.reflow();
-                    if self.overlay.is_some() {
-                        Change::Paint
-                    } else {
-                        Change::Page
-                    }
+                    Change::Footer
                 }
             }
-            Event::Key(_) | Event::FocusGained | Event::FocusLost | Event::Paste(_) => Change::None,
+            KeyCode::Left | KeyCode::Up | KeyCode::PageUp => self.turn(false),
+            KeyCode::Right | KeyCode::Down | KeyCode::PageDown | KeyCode::Char(' ') => {
+                self.turn(true)
+            }
+            KeyCode::Char('+' | '=') => self.zoom(true),
+            KeyCode::Char('-') => self.zoom(false),
+            KeyCode::Char('h') => self.save().await?,
+            KeyCode::Backspace
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::Tab
+            | KeyCode::BackTab
+            | KeyCode::Delete
+            | KeyCode::Insert
+            | KeyCode::F(_)
+            | KeyCode::Char(_)
+            | KeyCode::Null
+            | KeyCode::CapsLock
+            | KeyCode::ScrollLock
+            | KeyCode::NumLock
+            | KeyCode::PrintScreen
+            | KeyCode::Pause
+            | KeyCode::Menu
+            | KeyCode::KeypadBegin
+            | KeyCode::Media(_)
+            | KeyCode::Modifier(_)
+            | KeyCode::Enter => Change::None,
         })
     }
 
@@ -701,8 +850,8 @@ impl Reader {
             .hit(x, y, radius * self.screen.geometry().scale)
     }
 
-    async fn mouse(&mut self, mouse: MouseEvent) -> Result<Change> {
-        Ok(match mouse.kind {
+    fn mouse(&mut self, mouse: MouseEvent) -> Change {
+        match mouse.kind {
             MouseEventKind::ScrollUp
             | MouseEventKind::ScrollDown
             | MouseEventKind::ScrollLeft
@@ -732,12 +881,12 @@ impl Reader {
                     Change::None
                 }
             }
-            MouseEventKind::Up(MouseButton::Left) => return self.release(mouse).await,
+            MouseEventKind::Up(MouseButton::Left) => self.release(mouse),
             MouseEventKind::Down(_)
             | MouseEventKind::Up(_)
             | MouseEventKind::Drag(_)
             | MouseEventKind::Moved => Change::None,
-        })
+        }
     }
 
     fn scroll(&mut self, down: bool, zoom: bool) -> Change {
@@ -757,36 +906,32 @@ impl Reader {
         }
     }
 
-    async fn release(&mut self, mouse: MouseEvent) -> Result<Change> {
+    fn release(&mut self, mouse: MouseEvent) -> Change {
         let Some((col, row, word)) = self.press.take() else {
-            return Ok(Change::None);
+            return Change::None;
         };
-        if row >= self.screen.page_rows() && mouse.row == row {
-            if self.selection.is_some() {
-                return self.save().await;
-            }
-            self.overlay = Some(Overlay::Menu);
-            return Ok(Change::Paint);
+        if row >= self.screen.page_rows() || mouse.row >= self.screen.page_rows() {
+            return Change::None;
         }
         if col != mouse.column || row != mouse.row {
             if let Some(start) = word
                 && let Some(end) = self.hit(mouse, 32.0)
             {
                 self.selection = Some(ordered(start, end));
-                return Ok(Change::Page);
+                return Change::Page;
             }
-            return Ok(if col.abs_diff(mouse.column) >= 4 {
+            return if col.abs_diff(mouse.column) >= 4 {
                 self.turn(col > mouse.column)
             } else {
                 Change::None
-            });
+            };
         }
         if self.selection.take().is_some() {
-            return Ok(Change::Page);
+            return Change::Page;
         }
         let x = u32::from(col);
         let columns = u32::from(self.screen.columns());
-        Ok(if word.is_none() && x.saturating_mul(4) < columns {
+        if word.is_none() && x.saturating_mul(4) < columns {
             self.turn(false)
         } else if word.is_none() && x.saturating_mul(4) >= columns.saturating_mul(3) {
             self.turn(true)
@@ -795,7 +940,7 @@ impl Reader {
             Change::Page
         } else {
             Change::None
-        })
+        }
     }
 }
 

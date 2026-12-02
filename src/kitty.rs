@@ -113,7 +113,6 @@ pub(crate) struct Terminal {
     out: io::BufWriter<io::Stdout>,
     image: Option<u8>,
     footer: Option<(Screen, [String; 2])>,
-    text: Option<(Screen, Vec<String>)>,
 }
 
 impl Terminal {
@@ -123,7 +122,6 @@ impl Terminal {
             out: io::BufWriter::new(io::stdout()),
             image: None,
             footer: None,
-            text: None,
         };
         execute!(
             term.out,
@@ -180,11 +178,6 @@ impl Terminal {
     ) -> io::Result<()> {
         let encoded = Bitmap::encode(pixels, size)?;
         self.synchronized(|term| {
-            if term.text.take().is_some() {
-                for row in 0..screen.page_rows() {
-                    term.line(row, screen.columns, "")?;
-                }
-            }
             term.place(
                 &encoded,
                 Placement {
@@ -194,16 +187,24 @@ impl Terminal {
                     rows: screen.page_rows(),
                 },
             )?;
-            if term.footer.as_ref().is_none_or(|&(previous, ref lines)| {
-                previous != screen || lines.each_ref().map(String::as_str) != footer
-            }) {
-                for (row, text) in (screen.page_rows()..screen.rows).zip(footer) {
-                    term.line(row, screen.columns, text)?;
-                }
-                term.footer = Some((screen, footer.map(str::to_owned)));
-            }
-            Ok(())
+            term.footer_lines(screen, footer)
         })
+    }
+
+    pub(crate) fn footer(&mut self, screen: Screen, lines: [&str; 2]) -> io::Result<()> {
+        self.synchronized(|term| term.footer_lines(screen, lines))
+    }
+
+    fn footer_lines(&mut self, screen: Screen, lines: [&str; 2]) -> io::Result<()> {
+        if self.footer.as_ref().is_none_or(|&(previous, ref old)| {
+            previous != screen || old.each_ref().map(String::as_str) != lines
+        }) {
+            for (row, text) in (screen.page_rows()..screen.rows).zip(lines) {
+                self.line(row, screen.columns, text)?;
+            }
+            self.footer = Some((screen, lines.map(str::to_owned)));
+        }
+        Ok(())
     }
 
     fn place(&mut self, bitmap: &Bitmap, placement: Placement) -> io::Result<()> {
@@ -236,34 +237,6 @@ impl Terminal {
             self.delete(previous)?;
         }
         Ok(())
-    }
-
-    fn text_frame(&mut self, screen: Screen, rows: &[String]) -> io::Result<()> {
-        let previous = self.text.take();
-        let comparable = previous.as_ref().filter(|frame| frame.0 == screen);
-        for row in 0..screen.rows {
-            let index = usize::from(row);
-            let line = rows.get(index).map_or("", String::as_str);
-            if comparable.is_none_or(|frame| frame.1.get(index).map_or("", String::as_str) != line)
-            {
-                self.line(row, screen.columns, line)?;
-            }
-        }
-        let mut lines = previous.map_or_else(Vec::new, |(_, lines)| lines);
-        rows.clone_into(&mut lines);
-        self.text = Some((screen, lines));
-        Ok(())
-    }
-
-    pub(crate) fn menu(&mut self, screen: Screen, rows: &[String]) -> io::Result<()> {
-        self.footer = None;
-        self.synchronized(|term| {
-            term.text_frame(screen, rows)?;
-            if let Some(id) = term.image.take() {
-                term.delete(id)?;
-            }
-            Ok(())
-        })
     }
 }
 

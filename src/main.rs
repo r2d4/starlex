@@ -1,15 +1,17 @@
 pub mod cli;
 pub mod client;
 pub mod covers;
+pub mod footer;
 pub mod home;
 pub mod kitty;
-pub mod overlay;
 pub mod reader;
 pub mod render;
 #[path = "runtime.env.rs"]
 pub mod runtime;
+pub mod search;
 pub mod shelf;
 pub mod skill;
+pub mod toc;
 pub mod typeset;
 
 use std::{
