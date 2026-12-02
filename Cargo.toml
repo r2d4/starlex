@@ -1,0 +1,35 @@
+[package]
+name = "starlex"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Retina Kitty Graphics EPUB reader and cross-device reading CLI"
+homepage = "https://starlex.dev"
+repository = "https://github.com/mattrickard/starlex.cli.oss"
+readme = "README.md"
+keywords = ["epub", "kitty", "reader", "cli"]
+categories = ["command-line-utilities"]
+publish = true
+
+[dependencies]
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+crossterm = { version = "0.29", features = ["event-stream"] }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+fontdue = "0.9"
+fs-err = "3"
+futures-util = "0.3"
+harfrust = "0.5"
+hypher = { version = "0.1", default-features = false, features = ["alloc", "english"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+num-traits = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+starlex-api = { version = "0.1.0", path = "../../api/oss" }
+swash = "0.2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time"] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
+toml = "1"
+unicode-segmentation = "1"
+unicode-width = "0.2"
