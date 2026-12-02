@@ -75,35 +75,6 @@ impl Screen {
         }
     }
 
-    pub(crate) fn cover_cells(self, columns: u16, rows: u16) -> (u16, u16) {
-        let cell_width = self
-            .pixel_width
-            .checked_div(u32::from(self.columns))
-            .unwrap_or(9)
-            .max(1);
-        let cell_height = self
-            .pixel_height
-            .checked_div(u32::from(self.rows))
-            .unwrap_or(18)
-            .max(1);
-        let width = u32::from(columns.min(32)).saturating_mul(cell_width).min(
-            u32::from(rows)
-                .saturating_mul(cell_height)
-                .saturating_mul(2)
-                .checked_div(3)
-                .unwrap_or_default(),
-        );
-        let height = width.saturating_mul(3).checked_div(2).unwrap_or_default();
-        (
-            u16::try_from(width.checked_div(cell_width).unwrap_or_default())
-                .unwrap_or(1)
-                .max(1),
-            u16::try_from(height.checked_div(cell_height).unwrap_or_default())
-                .unwrap_or(1)
-                .max(1),
-        )
-    }
-
     pub(crate) fn pointer(self, column: u16, row: u16) -> (f32, f32) {
         use crate::typeset::pixels;
         let geometry = self.geometry();
@@ -143,7 +114,6 @@ pub(crate) struct Terminal {
     image: Option<u8>,
     footer: Option<(Screen, [String; 2])>,
     text: Option<(Screen, Vec<String>)>,
-    cover: Option<(u64, Placement)>,
 }
 
 impl Terminal {
@@ -154,7 +124,6 @@ impl Terminal {
             image: None,
             footer: None,
             text: None,
-            cover: None,
         };
         execute!(
             term.out,
@@ -225,7 +194,6 @@ impl Terminal {
                     rows: screen.page_rows(),
                 },
             )?;
-            term.cover = None;
             if term.footer.as_ref().is_none_or(|&(previous, ref lines)| {
                 previous != screen || lines.each_ref().map(String::as_str) != footer
             }) {
@@ -270,30 +238,6 @@ impl Terminal {
         Ok(())
     }
 
-    pub(crate) fn home_view(
-        &mut self,
-        screen: Screen,
-        rows: &[String],
-        cover: Option<(&Bitmap, Placement, u64)>,
-    ) -> io::Result<()> {
-        self.footer = None;
-        self.synchronized(|term| {
-            term.text_frame(screen, rows)?;
-            if let Some((bitmap, placement, serial)) = cover {
-                if term.cover != Some((serial, placement)) {
-                    term.place(bitmap, placement)?;
-                    term.cover = Some((serial, placement));
-                }
-            } else {
-                term.cover = None;
-                if let Some(id) = term.image.take() {
-                    term.delete(id)?;
-                }
-            }
-            Ok(())
-        })
-    }
-
     fn text_frame(&mut self, screen: Screen, rows: &[String]) -> io::Result<()> {
         let previous = self.text.take();
         let comparable = previous.as_ref().filter(|frame| frame.0 == screen);
@@ -312,7 +256,14 @@ impl Terminal {
     }
 
     pub(crate) fn menu(&mut self, screen: Screen, rows: &[String]) -> io::Result<()> {
-        self.home_view(screen, rows, None)
+        self.footer = None;
+        self.synchronized(|term| {
+            term.text_frame(screen, rows)?;
+            if let Some(id) = term.image.take() {
+                term.delete(id)?;
+            }
+            Ok(())
+        })
     }
 }
 

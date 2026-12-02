@@ -8,6 +8,7 @@ pub mod reader;
 pub mod render;
 #[path = "runtime.env.rs"]
 pub mod runtime;
+pub mod shelf;
 pub mod skill;
 pub mod typeset;
 

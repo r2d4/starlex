@@ -8,8 +8,6 @@ use starlex_api::{
     wire::WordId,
 };
 use tokio::task::JoinHandle;
-use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
 use crate::{client::Client, kitty::Screen, render::anchor};
 
@@ -52,24 +50,6 @@ impl Cursor {
             self.index.saturating_sub(1)
         };
     }
-}
-
-pub(crate) fn fit(text: &str, columns: u16) -> String {
-    let mut result = String::new();
-    let mut room = usize::from(columns);
-    for cluster in text
-        .graphemes(true)
-        .filter(|cluster| !cluster.chars().any(char::is_control))
-    {
-        let width = cluster.width();
-        if width > room {
-            break;
-        }
-        result.push_str(cluster);
-        room = room.saturating_sub(width);
-    }
-    result.push_str(&" ".repeat(room));
-    result
 }
 
 #[derive(Clone, Copy)]

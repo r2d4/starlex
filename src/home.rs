@@ -1,17 +1,18 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, future::poll_fn, task::Poll, time::Duration};
 
 use crossterm::event::{
     Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use futures_util::StreamExt;
-use starlex_api::wire::{ApiSession, BookSummary, SessionStatus, WebSocketServerFrame};
+use starlex_api::wire::{ApiSession, BookSummary, WebSocketServerFrame};
+use tokio::time::{Instant, sleep_until};
 
 use crate::{
     Result,
     client::{self, Client},
-    covers::{Covers, Subject},
-    kitty::{Placement, Screen, Terminal},
-    overlay::{Cursor, fit},
+    covers::Covers,
+    kitty::{Screen, Terminal},
+    shelf::{Focus, Frame, Hit, Layout, Shelf},
     typeset::Fonts,
 };
 
@@ -23,19 +24,14 @@ pub(crate) enum Destination {
     Quit,
 }
 
-#[derive(Clone, Copy)]
-enum Row {
-    Sessions,
-    Session(usize),
-    Library,
-    Book(usize),
-}
-
 struct Home {
     books: Vec<BookSummary>,
     sessions: Vec<ApiSession>,
-    rows: Vec<Row>,
-    cursor: Cursor,
+    filtered_books: Vec<usize>,
+    filtered_sessions: Vec<usize>,
+    focus: Option<Focus>,
+    session_start: usize,
+    book_start: usize,
     query: String,
     editing: bool,
     notice: String,
@@ -46,8 +42,11 @@ impl Home {
         let mut state = Self {
             books,
             sessions,
-            rows: Vec::new(),
-            cursor: Cursor::default(),
+            filtered_books: Vec::new(),
+            filtered_sessions: Vec::new(),
+            focus: None,
+            session_start: 0,
+            book_start: 0,
             query: String::new(),
             editing: false,
             notice: String::new(),
@@ -56,7 +55,7 @@ impl Home {
         state
     }
 
-    fn rebuild(&mut self, selected: Option<(bool, String)>) {
+    fn rebuild(&mut self, selected: Option<&(bool, String)>) {
         self.sessions.sort_by(|a, b| {
             b.updated_at
                 .cmp(&a.updated_at)
@@ -77,122 +76,99 @@ impl Home {
                     .push(session);
             }
         }
-        self.rows.clear();
-        self.rows.push(Row::Sessions);
-        self.rows.extend(
-            self.sessions
-                .iter()
-                .enumerate()
-                .filter_map(|(index, session)| {
-                    let filename = filenames
-                        .get(session.book_id.as_str())
-                        .copied()
-                        .unwrap_or_default();
-                    matches_query(
-                        &search,
-                        [
-                            &session.title,
-                            &session.author,
-                            filename,
-                            session.chapter_title.as_deref().unwrap_or_default(),
-                            session.device.as_deref().unwrap_or_default(),
-                        ],
-                    )
-                    .then_some(Row::Session(index))
-                }),
-        );
-        self.rows.push(Row::Library);
-        self.rows
-            .extend(self.books.iter().enumerate().filter_map(|(index, book)| {
+        self.filtered_sessions = self
+            .sessions
+            .iter()
+            .enumerate()
+            .filter_map(|(index, session)| {
+                let filename = filenames
+                    .get(session.book_id.as_str())
+                    .copied()
+                    .unwrap_or_default();
+                matches_query(
+                    &search,
+                    [
+                        &session.title,
+                        &session.author,
+                        filename,
+                        session.chapter_title.as_deref().unwrap_or_default(),
+                        session.device.as_deref().unwrap_or_default(),
+                    ],
+                )
+                .then_some(index)
+            })
+            .collect();
+        self.filtered_books = self
+            .books
+            .iter()
+            .enumerate()
+            .filter_map(|(index, book)| {
                 let sessions = related
                     .get(book.id.as_str())
                     .map_or_else(|| <&[&ApiSession]>::default(), Vec::as_slice);
-                book_matches(&search, book, sessions).then_some(Row::Book(index))
-            }));
-        let index = selected
-            .and_then(|key| {
-                self.rows.iter().position(|&row| {
-                    self.key(row)
-                        .is_some_and(|(session, id)| key.0 == session && key.1 == id)
-                })
+                book_matches(&search, book, sessions).then_some(index)
             })
-            .unwrap_or_else(|| self.cursor.index());
-        self.cursor
-            .select(index.min(self.rows.len().saturating_sub(1)));
-        if self.selected().is_none() {
-            self.navigate(true, 1);
-        }
-        if self.selected().is_none() {
-            self.navigate(false, 1);
-        }
+            .collect();
+        self.choose(selected);
     }
 
-    fn key(&self, row: Row) -> Option<(bool, &str)> {
-        match row {
-            Row::Session(index) => self
-                .sessions
-                .get(index)
-                .map(|session| (true, session.id.as_str())),
-            Row::Book(index) => self.books.get(index).map(|book| (false, book.id.as_str())),
-            Row::Sessions | Row::Library => None,
-        }
+    fn choose(&mut self, selected: Option<&(bool, String)>) {
+        self.focus = selected
+            .and_then(|&(session, ref id)| {
+                if session {
+                    self.filtered_sessions
+                        .iter()
+                        .position(|index| {
+                            self.sessions.get(*index).is_some_and(|item| item.id == *id)
+                        })
+                        .map(Focus::Session)
+                } else {
+                    self.filtered_books
+                        .iter()
+                        .position(|index| self.books.get(*index).is_some_and(|item| item.id == *id))
+                        .map(Focus::Book)
+                }
+            })
+            .or_else(|| {
+                if self.filtered_sessions.is_empty() {
+                    (!self.filtered_books.is_empty()).then_some(Focus::Book(0))
+                } else {
+                    Some(Focus::Session(0))
+                }
+            });
     }
 
-    fn selected(&self) -> Option<(bool, &str)> {
-        self.rows
-            .get(self.cursor.index())
-            .and_then(|&row| self.key(row))
+    fn session(&self, index: usize) -> Option<&ApiSession> {
+        self.sessions.get(*self.filtered_sessions.get(index)?)
+    }
+
+    fn book(&self, index: usize) -> Option<&BookSummary> {
+        self.books.get(*self.filtered_books.get(index)?)
     }
 
     fn selection_key(&self) -> Option<(bool, String)> {
-        self.selected()
-            .map(|(session, id)| (session, id.to_owned()))
-    }
-
-    fn navigate(&mut self, down: bool, count: usize) {
-        let mut remaining = count;
-        let mut index = self.cursor.index();
-        loop {
-            let next = if down {
-                index.saturating_add(1)
-            } else {
-                index.saturating_sub(1)
-            };
-            if next == index || next >= self.rows.len() {
-                break;
-            }
-            index = next;
-            if self
-                .rows
-                .get(index)
-                .is_some_and(|&row| self.key(row).is_some())
-            {
-                self.cursor.select(index);
-                remaining = remaining.saturating_sub(1);
-                if remaining == 0 {
-                    break;
-                }
-            }
+        match self.focus? {
+            Focus::Session(index) => self
+                .session(index)
+                .map(|session| (true, session.id.clone())),
+            Focus::Book(index) => self.book(index).map(|book| (false, book.id.clone())),
         }
     }
 
     fn destination(&self) -> Option<Destination> {
-        match *self.rows.get(self.cursor.index())? {
-            Row::Session(index) => self
-                .sessions
-                .get(index)
+        match self.focus? {
+            Focus::Session(index) => self
+                .session(index)
                 .cloned()
                 .map(Box::new)
                 .map(Destination::Session),
-            Row::Book(index) => self
-                .books
-                .get(index)
+            Focus::Book(index) => self
+                .book(index)
                 .map(|book| Destination::Book(book.id.clone())),
-            Row::Sessions | Row::Library => None,
         }
     }
 
-    fn live(&mut self, frame: WebSocketServerFrame) {
+    fn live(&mut self, frame: WebSocketServerFrame) -> bool {
         let key = self.selection_key();
         let book_id = match frame {
             WebSocketServerFrame::SessionUpdated { session, .. } => {
@@ -200,7 +176,7 @@ impl Home {
                 if let Some(existing) = self.sessions.iter_mut().find(|item| item.id == session.id)
                 {
                     if existing.updated_at > session.updated_at {
-                        return;
+                        return false;
                     }
                     *existing = session;
                 } else {
@@ -210,16 +186,16 @@ impl Home {
             }
             WebSocketServerFrame::SessionDeleted { id } => {
                 let Some(index) = self.sessions.iter().position(|item| item.id == id) else {
-                    return;
+                    return false;
                 };
                 self.sessions.remove(index).book_id
             }
             WebSocketServerFrame::Pong
             | WebSocketServerFrame::Subscribed { .. }
             | WebSocketServerFrame::MetaUpdated { .. }
-            | WebSocketServerFrame::MetaDeleted { .. } => return,
+            | WebSocketServerFrame::MetaDeleted { .. } => return false,
         };
-        self.rebuild(key);
+        self.rebuild(key.as_ref());
         if let Some(book) = self.books.iter_mut().find(|book| book.id == book_id) {
             book.progress = self
                 .sessions
@@ -227,20 +203,22 @@ impl Home {
                 .find(|session| session.book_id == book_id)
                 .map_or(0.0, |session| session.progress);
         }
+        true
     }
 
     async fn refresh(&mut self, client: &Client) -> Result<()> {
         let key = self.selection_key();
         (self.books, self.sessions) =
             tokio::try_join!(client.books(None), client.sessions(None, false))?;
-        self.rebuild(key);
+        self.rebuild(key.as_ref());
         Ok(())
     }
 
     fn filter(&mut self) {
         let key = self.selection_key();
-        self.cursor.reset();
-        self.rebuild(key);
+        self.session_start = 0;
+        self.book_start = 0;
+        self.rebuild(key.as_ref());
     }
 
     fn type_key(&mut self, key: KeyEvent) {
@@ -256,115 +234,6 @@ impl Home {
             return;
         }
         self.filter();
-    }
-
-    async fn key_event(
-        &mut self,
-        client: &Client,
-        key: KeyEvent,
-        view: View,
-    ) -> Result<Option<Destination>> {
-        let code = key.code;
-        if code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL)
-            || !self.editing && code == KeyCode::Char('q')
-        {
-            return Ok(Some(Destination::Quit));
-        }
-        if code == KeyCode::Esc {
-            if !self.editing {
-                return Ok(Some(if view.can_return {
-                    Destination::Return
-                } else {
-                    Destination::Quit
-                }));
-            }
-            self.editing = false;
-            self.query.clear();
-            self.filter();
-        } else if code == KeyCode::Enter {
-            return Ok(self.destination());
-        } else if code == KeyCode::Char('k') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            self.editing = true;
-        } else if matches!(
-            code,
-            KeyCode::Up | KeyCode::PageUp | KeyCode::Down | KeyCode::PageDown
-        ) {
-            self.navigate(
-                matches!(code, KeyCode::Down | KeyCode::PageDown),
-                if matches!(code, KeyCode::PageUp | KeyCode::PageDown) {
-                    view.count()
-                } else {
-                    1
-                },
-            );
-        } else if self.editing {
-            self.type_key(key);
-        } else if code == KeyCode::Char('/') {
-            self.editing = true;
-        } else if matches!(code, KeyCode::Char('j' | 'k')) {
-            self.navigate(code == KeyCode::Char('j'), 1);
-        } else if matches!(code, KeyCode::Home | KeyCode::End) {
-            self.navigate(code == KeyCode::End, self.rows.len());
-        } else if code == KeyCode::Char('r') {
-            self.refresh(client).await?;
-        } else if matches!(code, KeyCode::Char('x') | KeyCode::Delete)
-            && let Some((true, id)) = self.selected()
-        {
-            client.delete(&["sessions", id]).await?;
-            self.refresh(client).await?;
-        }
-        Ok(None)
-    }
-
-    async fn event(
-        &mut self,
-        client: &Client,
-        event: Event,
-        view: View,
-    ) -> Result<Option<Destination>> {
-        match event {
-            Event::Key(key) if key.kind != KeyEventKind::Release => {
-                self.key_event(client, key, view).await
-            }
-            Event::Mouse(mouse) => {
-                if mouse.kind == MouseEventKind::ScrollUp {
-                    self.navigate(false, 1);
-                } else if mouse.kind == MouseEventKind::ScrollDown {
-                    self.navigate(true, 1);
-                } else if mouse.kind == MouseEventKind::Up(MouseButton::Left)
-                    && mouse.column < view.left()
-                {
-                    if mouse.row == 1 {
-                        self.editing = true;
-                    } else if (2..view.footer()).contains(&mouse.row) {
-                        let index = self
-                            .cursor
-                            .start()
-                            .saturating_add(usize::from(mouse.row.saturating_sub(2)));
-                        if self
-                            .rows
-                            .get(index)
-                            .is_some_and(|&row| self.key(row).is_some())
-                        {
-                            self.cursor.select(index);
-                            return Ok(self.destination());
-                        }
-                    }
-                }
-                Ok(None)
-            }
-            Event::Paste(text) if self.editing => {
-                self.query
-                    .extend(text.chars().filter(|character| !character.is_control()));
-                self.filter();
-                Ok(None)
-            }
-            Event::FocusGained
-            | Event::FocusLost
-            | Event::Resize(_, _)
-            | Event::Key(_)
-            | Event::Paste(_) => Ok(None),
-        }
     }
 }
 
@@ -395,238 +264,450 @@ fn matches_query<const N: usize>(query: &str, fields: [&str; N]) -> bool {
         .all(|token| lower.iter().any(|field| field.contains(token)))
 }
 
-#[derive(Clone, Copy)]
-struct View {
-    screen: Screen,
-    can_return: bool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Motion {
+    Left,
+    Right,
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    First,
+    Last,
 }
 
-impl View {
-    fn left(self) -> u16 {
-        let width = self.screen.columns();
-        if width < 72 {
-            width
-        } else {
-            width.saturating_mul(62).checked_div(100).unwrap_or(width)
-        }
-    }
-
-    fn placement(self) -> Option<Placement> {
-        let right = self.screen.columns().saturating_sub(self.left());
-        if right == 0 || self.screen.rows() < 14 {
-            return None;
-        }
-        let (columns, rows) = self.screen.cover_cells(
-            right.saturating_sub(2),
-            self.screen.rows().saturating_sub(9),
-        );
-        Some(Placement {
-            column: self.left().saturating_add(
-                right
-                    .saturating_sub(columns)
-                    .checked_div(2)
-                    .unwrap_or_default(),
-            ),
-            row: 2,
-            columns,
-            rows,
+impl Motion {
+    fn key(code: KeyCode, normal: bool) -> Option<Self> {
+        [
+            (KeyCode::Left, 'h', Self::Left),
+            (KeyCode::Right, 'l', Self::Right),
+            (KeyCode::Up, 'k', Self::Up),
+            (KeyCode::Down, 'j', Self::Down),
+        ]
+        .into_iter()
+        .find_map(|(arrow, letter, motion)| {
+            (code == arrow || normal && code == KeyCode::Char(letter)).then_some(motion)
+        })
+        .or_else(|| {
+            [
+                (KeyCode::Home, Self::First),
+                (KeyCode::End, Self::Last),
+                (KeyCode::PageUp, Self::PageUp),
+                (KeyCode::PageDown, Self::PageDown),
+            ]
+            .into_iter()
+            .find_map(|(key, motion)| (code == key).then_some(motion))
         })
     }
-
-    const fn footer(self) -> u16 {
-        self.screen.rows().saturating_sub(1)
-    }
-
-    fn count(self) -> usize {
-        usize::from(self.footer().saturating_sub(2)).max(1)
-    }
-}
-
-struct Detail<'a> {
-    id: &'a str,
-    title: &'a str,
-    author: &'a str,
-    progress: f64,
-    session: Option<&'a ApiSession>,
 }
 
 impl Home {
-    fn detail(&self) -> Option<Detail<'_>> {
-        match *self.rows.get(self.cursor.index())? {
-            Row::Session(index) => self.sessions.get(index).map(|session| Detail {
-                id: &session.book_id,
-                title: &session.title,
-                author: &session.author,
-                progress: session.progress,
-                session: Some(session),
-            }),
-            Row::Book(index) => self.books.get(index).map(|book| Detail {
-                id: &book.id,
-                title: &book.title,
-                author: &book.author,
-                progress: book.progress,
-                session: None,
-            }),
-            Row::Sessions | Row::Library => None,
-        }
-    }
-
-    fn label(&self, row: Row) -> String {
-        match row {
-            Row::Sessions => "  SESSIONS".to_owned(),
-            Row::Library => "  LIBRARY".to_owned(),
-            Row::Session(index) => self
-                .sessions
-                .get(index)
-                .map_or_else(String::new, |session| {
-                    let (mark, _) = status(session.status);
-                    let chapter = session.chapter_title.as_deref().unwrap_or("—");
-                    let device = session.device.as_deref().unwrap_or("—");
-                    format!(
-                        "{mark} {}  {}  ·  {chapter}  ·  {device}",
-                        session.title,
-                        percent(session.progress)
-                    )
-                }),
-            Row::Book(index) => self.books.get(index).map_or_else(String::new, |book| {
-                let progress = if book.progress > 0.0 {
-                    format!("{}  ", percent(book.progress))
-                } else {
-                    String::new()
-                };
-                format!("{progress}{}  ·  {}", book.title, book.author)
-            }),
-        }
-    }
-
-    fn draw(&mut self, terminal: &mut Terminal, view: View, covers: &Covers) -> Result<()> {
-        self.cursor.reveal(view.count());
-        let mut lines = Vec::from([
-            "  Starlex".to_owned(),
-            if self.editing {
-                format!("  Search  {}▏", self.query)
-            } else {
-                "  Search  / or Ctrl+K".to_owned()
-            },
-        ]);
-        lines.extend(
-            self.rows
-                .iter()
-                .enumerate()
-                .skip(self.cursor.start())
-                .take(view.count())
-                .map(|(index, &row)| {
-                    let label = self.label(row);
-                    if matches!(row, Row::Sessions | Row::Library) {
-                        label
-                    } else {
-                        let prefix = if index == self.cursor.index() {
-                            "› "
-                        } else {
-                            "  "
-                        };
-                        format!("{prefix}{label}")
+    fn navigate(&mut self, layout: Layout, motion: Motion) {
+        let books = self.filtered_books.len();
+        let sessions = self.filtered_sessions.len();
+        self.focus = match self.focus {
+            Some(Focus::Session(index)) => {
+                let next = match motion {
+                    Motion::Left => Focus::Session(index.saturating_sub(1)),
+                    Motion::Right => {
+                        Focus::Session(index.saturating_add(1).min(sessions.saturating_sub(1)))
                     }
-                }),
-        );
-        if self.selected().is_none() {
-            let empty = if self.query.is_empty() {
-                "  No sessions or books"
-            } else {
-                "  No matches"
-            };
-            lines.push(empty.to_owned());
-        }
-        lines.resize(usize::from(view.screen.rows()), String::new());
-        if let Some(footer) = lines.last_mut() {
-            let back = if view.can_return {
-                "Esc book"
-            } else {
-                "Esc quit"
-            };
-            *footer = if self.notice.is_empty() {
-                format!("  ↑↓ select · Enter open · x delete session · r refresh · {back} · q quit")
-            } else {
-                self.notice.clone()
-            };
-        }
-        let detail = self.detail();
-        let placement = view.placement();
-        if view.left() < view.screen.columns() {
-            let visible = lines.iter_mut().take(usize::from(view.footer()));
-            for line in visible {
-                fit(line, view.left()).trim_end().clone_into(line);
+                    Motion::First => Focus::Session(0),
+                    Motion::Last if books > 0 => Focus::Book(books.saturating_sub(1)),
+                    Motion::Last => Focus::Session(sessions.saturating_sub(1)),
+                    Motion::Down | Motion::PageDown if books > 0 => {
+                        let slot = index.saturating_sub(self.session_start);
+                        let column = slot
+                            .saturating_mul(2)
+                            .saturating_add(1)
+                            .saturating_mul(layout.columns)
+                            .checked_div(layout.cards.saturating_mul(2))
+                            .unwrap_or_default();
+                        Focus::Book(
+                            self.book_start
+                                .saturating_add(column)
+                                .min(books.saturating_sub(1)),
+                        )
+                    }
+                    Motion::Up | Motion::Down | Motion::PageUp | Motion::PageDown => {
+                        Focus::Session(index)
+                    }
+                };
+                Some(next)
             }
-            if let Some(book) = detail.as_ref() {
-                let first =
-                    placement.map_or(2, |position| position.row.saturating_add(position.rows));
-                let right = detail_lines(book);
-                for (line, label) in lines
-                    .iter_mut()
-                    .take(usize::from(view.footer()))
-                    .skip(usize::from(first))
-                    .zip(right)
-                {
-                    let left = fit(line, view.left());
-                    *line = format!("{left}  {label}");
+            Some(Focus::Book(index)) => Some(self.grid_motion(index, motion, layout)),
+            None => None,
+        };
+    }
+
+    fn grid_motion(&self, index: usize, motion: Motion, layout: Layout) -> Focus {
+        let end = self.filtered_books.len().saturating_sub(1);
+        let column = index.checked_rem(layout.columns).unwrap_or_default();
+        let row = index.saturating_sub(column);
+        let sessions = self.filtered_sessions.len();
+        let next = match motion {
+            Motion::Left => index.saturating_sub(1),
+            Motion::Right => index.saturating_add(1),
+            Motion::Up if row == 0 && sessions > 0 => {
+                let slot = column
+                    .saturating_mul(2)
+                    .saturating_add(1)
+                    .saturating_mul(layout.cards)
+                    .checked_div(layout.columns.saturating_mul(2))
+                    .unwrap_or_default();
+                return Focus::Session(
+                    self.session_start
+                        .saturating_add(slot)
+                        .min(sessions.saturating_sub(1)),
+                );
+            }
+            Motion::Up if row > 0 => index.saturating_sub(layout.columns),
+            Motion::Down if row.saturating_add(layout.columns) <= end => {
+                index.saturating_add(layout.columns)
+            }
+            Motion::Up | Motion::Down => index,
+            Motion::PageUp => index.saturating_sub(layout.page()),
+            Motion::PageDown => index.saturating_add(layout.page()),
+            Motion::First => 0,
+            Motion::Last => end,
+        };
+        Focus::Book(next.min(end))
+    }
+
+    fn reveal(&mut self, layout: Layout) {
+        let last_sessions = self.filtered_sessions.len().saturating_sub(layout.cards);
+        let last_row = self
+            .filtered_books
+            .len()
+            .saturating_sub(1)
+            .checked_div(layout.columns)
+            .unwrap_or_default();
+        let last_start = last_row.saturating_add(1).saturating_sub(layout.rows);
+        self.session_start = self.session_start.min(last_sessions);
+        let start = self
+            .book_start
+            .checked_div(layout.columns)
+            .unwrap_or_default()
+            .min(last_start);
+        self.book_start = start.saturating_mul(layout.columns);
+        match self.focus {
+            Some(Focus::Session(index)) => {
+                self.session_start = reveal(self.session_start, index, layout.cards);
+            }
+            Some(Focus::Book(index)) => {
+                let row = index.checked_div(layout.columns).unwrap_or_default();
+                self.book_start = reveal(start, row, layout.rows).saturating_mul(layout.columns);
+            }
+            None => {}
+        }
+    }
+
+    fn wheel(&mut self, layout: Layout, over_sessions: bool, forward: bool) {
+        if over_sessions && !self.filtered_sessions.is_empty() {
+            let maximum = self.filtered_sessions.len().saturating_sub(layout.cards);
+            let slot = match self.focus {
+                Some(Focus::Session(index)) => index.saturating_sub(self.session_start),
+                Some(Focus::Book(_)) | None => 0,
+            };
+            self.session_start = step(self.session_start, forward).min(maximum);
+            self.focus = Some(Focus::Session(self.session_start.saturating_add(slot)));
+        } else if !self.filtered_books.is_empty() {
+            let end = self.filtered_books.len().saturating_sub(1);
+            let start = self
+                .book_start
+                .checked_div(layout.columns)
+                .unwrap_or_default();
+            let last = end.checked_div(layout.columns).unwrap_or_default();
+            let maximum = last.saturating_add(1).saturating_sub(layout.rows);
+            let slot = match self.focus {
+                Some(Focus::Book(index)) => index.saturating_sub(self.book_start),
+                Some(Focus::Session(_)) | None => 0,
+            };
+            self.book_start = step(start, forward)
+                .min(maximum)
+                .saturating_mul(layout.columns);
+            self.focus = Some(Focus::Book(self.book_start.saturating_add(slot).min(end)));
+        }
+    }
+
+    fn motion_or_type(&mut self, view: View, key: KeyEvent) -> bool {
+        if let Some(motion) = Motion::key(key.code, !self.editing) {
+            self.navigate(view.layout, motion);
+        } else if self.editing {
+            self.type_key(key);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    async fn key_event(
+        &mut self,
+        client: &Client,
+        key: KeyEvent,
+        view: View,
+    ) -> Result<Option<Destination>> {
+        let code = key.code;
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        if code == KeyCode::Char('c') && control || !self.editing && code == KeyCode::Char('q') {
+            return Ok(Some(Destination::Quit));
+        }
+        if code == KeyCode::Esc {
+            if !self.editing {
+                return Ok(Some(if view.can_return {
+                    Destination::Return
+                } else {
+                    Destination::Quit
+                }));
+            }
+            self.editing = false;
+            self.query.clear();
+            self.filter();
+        } else if code == KeyCode::Enter {
+            return Ok(self.destination());
+        } else if code == KeyCode::Char('k') && control
+            || !self.editing && code == KeyCode::Char('/')
+        {
+            self.editing = true;
+        } else if !self.motion_or_type(view, key) {
+            self.normal_action(client, code).await?;
+        }
+        Ok(None)
+    }
+
+    async fn normal_action(&mut self, client: &Client, code: KeyCode) -> Result<()> {
+        if code == KeyCode::Char('r') {
+            self.refresh(client).await?;
+        } else if matches!(code, KeyCode::Char('x') | KeyCode::Delete)
+            && let Some(Focus::Session(index)) = self.focus
+            && let Some(session) = self.session(index)
+        {
+            client.delete(&["sessions", &session.id]).await?;
+            self.refresh(client).await?;
+        }
+        Ok(())
+    }
+
+    async fn event(
+        &mut self,
+        client: &Client,
+        event: &Event,
+        view: View,
+        frame: &Frame,
+    ) -> Result<Option<Destination>> {
+        match *event {
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                self.key_event(client, key, view).await
+            }
+            Event::Mouse(mouse) => {
+                let point = view.screen.pointer(mouse.column, mouse.row);
+                match mouse.kind {
+                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                        self.wheel(
+                            view.layout,
+                            view.layout.over_sessions(point),
+                            mouse.kind == MouseEventKind::ScrollDown,
+                        );
+                    }
+                    MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight => {
+                        if view.layout.over_sessions(point) {
+                            self.wheel(
+                                view.layout,
+                                true,
+                                mouse.kind == MouseEventKind::ScrollRight,
+                            );
+                        }
+                    }
+                    MouseEventKind::Up(MouseButton::Left) => match frame.hit(point) {
+                        Some(Hit::Search) => self.editing = true,
+                        Some(Hit::Item(focus)) => {
+                            self.focus = Some(focus);
+                            return Ok(self.destination());
+                        }
+                        None => {}
+                    },
+                    MouseEventKind::Down(_)
+                    | MouseEventKind::Up(MouseButton::Right | MouseButton::Middle)
+                    | MouseEventKind::Drag(_)
+                    | MouseEventKind::Moved => {}
                 }
+                Ok(None)
+            }
+            Event::Paste(ref text) if self.editing => {
+                self.query
+                    .extend(text.chars().filter(|character| !character.is_control()));
+                self.filter();
+                Ok(None)
+            }
+            Event::FocusGained
+            | Event::FocusLost
+            | Event::Resize(_, _)
+            | Event::Key(_)
+            | Event::Paste(_) => Ok(None),
+        }
+    }
+
+    fn with_shelf<T>(&self, action: impl FnOnce(Shelf<'_>) -> T) -> T {
+        let sessions: Vec<_> = self
+            .filtered_sessions
+            .iter()
+            .filter_map(|&index| self.sessions.get(index))
+            .collect();
+        let books: Vec<_> = self
+            .filtered_books
+            .iter()
+            .filter_map(|&index| self.books.get(index))
+            .collect();
+        action(Shelf {
+            sessions: &sessions,
+            books: &books,
+            session_start: self.session_start,
+            book_start: self.book_start,
+            focus: self.focus,
+            query: &self.query,
+            editing: self.editing,
+        })
+    }
+
+    fn draw(
+        &mut self,
+        client: &Client,
+        terminal: &mut Terminal,
+        fonts: &Fonts,
+        covers: &mut Covers,
+        view: View,
+    ) -> Result<Frame> {
+        self.reveal(view.layout);
+        let frame = self.with_shelf(|shelf| {
+            covers.prioritize(client, &shelf.cover_ids(view.layout));
+            shelf.paint(view.layout, fonts, covers)
+        });
+        let back = if self.editing {
+            "Esc clear search"
+        } else if view.can_return {
+            "Esc return to book"
+        } else {
+            "Esc quit"
+        };
+        let actions = format!("  / Search  ·  x Delete session  ·  r Refresh  ·  {back}");
+        let help = if self.notice.is_empty() {
+            actions.as_str()
+        } else {
+            &self.notice
+        };
+        terminal.page(
+            view.screen,
+            frame.canvas.as_raw(),
+            frame.canvas.dimensions(),
+            ["  ← ↑ ↓ → Move  ·  Enter Open  ·  PgUp/PgDn Browse", help],
+        )?;
+        Ok(frame)
+    }
+}
+
+const fn step(index: usize, forward: bool) -> usize {
+    if forward {
+        index.saturating_add(1)
+    } else {
+        index.saturating_sub(1)
+    }
+}
+
+fn reveal(start: usize, selected: usize, capacity: usize) -> usize {
+    start.clamp(
+        selected.saturating_add(1).saturating_sub(capacity),
+        selected,
+    )
+}
+
+#[derive(Clone, Copy)]
+struct View {
+    screen: Screen,
+    layout: Layout,
+    can_return: bool,
+}
+
+struct Input<'a> {
+    stream: &'a mut EventStream,
+    queued: Option<std::io::Result<Event>>,
+}
+
+impl Input<'_> {
+    async fn next(&mut self) -> Option<std::io::Result<Event>> {
+        match self.queued.take() {
+            Some(event) => Some(event),
+            None => self.stream.next().await,
+        }
+    }
+
+    async fn batch(&mut self, state: &mut Home, view: &mut View, first: &Event) {
+        if !batchable(first) {
+            return;
+        }
+        for _ in 0..127 {
+            let Poll::Ready(Some(event)) =
+                poll_fn(|context| Poll::Ready(self.stream.poll_next_unpin(context))).await
+            else {
+                break;
+            };
+            let Ok(Event::Key(key)) = event else {
+                self.queued = Some(event);
+                break;
+            };
+            if !batchable(&Event::Key(key)) {
+                self.queued = Some(Ok(Event::Key(key)));
+                break;
+            }
+            if key.kind != KeyEventKind::Release {
+                view.layout = Layout::new(view.screen, !state.filtered_sessions.is_empty());
+                state.reveal(view.layout);
+                state.motion_or_type(*view, key);
             }
         }
-        let cover = detail.zip(placement).and_then(|(book, position)| {
-            covers
-                .bitmap(book.id)
-                .map(|(bitmap, serial)| (bitmap, position, serial))
-        });
-        Ok(terminal.home_view(view.screen, &lines, cover)?)
     }
 }
 
-fn percent(progress: f64) -> String {
-    format!("{:.0}%", progress.clamp(0.0, 1.0) * 100.0)
+fn batchable(event: &Event) -> bool {
+    let &Event::Key(key) = event else {
+        return false;
+    };
+    Motion::key(key.code, false).is_some()
+        || key.code == KeyCode::Backspace
+        || matches!(key.code, KeyCode::Char(character) if !matches!(character, 'q' | 'r' | 'x' | '/'))
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
 }
 
-const fn status(status: SessionStatus) -> (&'static str, &'static str) {
-    match status {
-        SessionStatus::Active => ("●", "Active"),
-        SessionStatus::Paused => ("○", "Paused"),
+fn handles_input(event: &Event) -> bool {
+    match *event {
+        Event::Key(key) => key.kind != KeyEventKind::Release,
+        Event::Mouse(mouse) => matches!(
+            mouse.kind,
+            MouseEventKind::Up(MouseButton::Left)
+                | MouseEventKind::ScrollUp
+                | MouseEventKind::ScrollDown
+                | MouseEventKind::ScrollLeft
+                | MouseEventKind::ScrollRight
+        ),
+        Event::Resize(_, _) | Event::Paste(_) => true,
+        Event::FocusGained | Event::FocusLost => false,
     }
 }
 
-fn detail_lines(book: &Detail<'_>) -> [String; 5] {
-    let bar: String = (1..=10)
-        .map(|step| {
-            if f64::from(step) <= book.progress * 10.0 {
-                '━'
-            } else {
-                '─'
-            }
-        })
-        .collect();
-    let (state, chapter) = book.session.map_or_else(
-        || (String::new(), String::new()),
-        |session| {
-            let (mark, state) = status(session.status);
-            let device = session.device.as_deref().unwrap_or("—");
-            (
-                format!("{mark} {state} · {device}"),
-                session.chapter_title.clone().unwrap_or_default(),
-            )
-        },
-    );
-    [
-        book.title.to_owned(),
-        book.author.to_owned(),
-        format!("{bar} {}", percent(book.progress)),
-        state,
-        chapter,
-    ]
+async fn cover_frame(deadline: Option<Instant>) {
+    if let Some(when) = deadline {
+        sleep_until(when).await;
+    } else {
+        std::future::pending::<()>().await;
+    }
 }
 
 pub(crate) async fn run(
     client: &Client,
     terminal: &mut Terminal,
     input: &mut EventStream,
-    fonts: &Arc<Fonts>,
+    fonts: &Fonts,
     covers: &mut Covers,
     can_return: bool,
 ) -> Result<Destination> {
@@ -636,24 +717,25 @@ pub(crate) async fn run(
     if socket.is_none() {
         "  Live sessions disconnected · r reconnect".clone_into(&mut state.notice);
     }
+    let screen = Screen::measure()?;
     let mut view = View {
-        screen: Screen::measure()?,
+        screen,
+        layout: Layout::new(screen, !state.filtered_sessions.is_empty()),
         can_return,
     };
+    let mut frame = state.draw(client, terminal, fonts, covers, view)?;
+    let mut keys = Input {
+        stream: input,
+        queued: None,
+    };
+    let mut cover_deadline = None;
     loop {
-        let subject = view
-            .placement()
-            .and_then(|_| state.detail())
-            .map(|book| Subject {
-                id: book.id.to_owned(),
-                title: book.title.to_owned(),
-                author: book.author.to_owned(),
-            });
-        covers.select(subject);
-        state.draw(terminal, view, covers)?;
-        tokio::select! {
-            received = input.next() => {
+        let repaint = tokio::select! {
+            received = keys.next() => {
                 let Some(event) = received.transpose()? else { return Ok(Destination::Quit) };
+                if !handles_input(&event) {
+                    continue;
+                }
                 if matches!(event, Event::Resize(_, _)) {
                     view.screen = Screen::measure()?;
                 }
@@ -663,21 +745,45 @@ pub(crate) async fn run(
                         state.notice.clear();
                     }
                 }
-                match state.event(client, event, view).await {
-                    Ok(Some(destination)) => return Ok(destination),
-                    Ok(None) => {}
+                match state.event(client, &event, view, &frame).await {
+                    Ok(Some(destination)) => {
+                        covers.prioritize(client, &[]);
+                        return Ok(destination);
+                    }
+                    Ok(None) => keys.batch(&mut state, &mut view, &event).await,
                     Err(error) => state.notice = format!("  {error}"),
                 }
+                true
             }
-            frame = client::receive(&mut socket) => {
-                if let Ok(Some(update)) = frame {
-                    state.live(update);
-                } else if frame.is_err() || socket.is_none() {
+            received = client::receive(&mut socket) => {
+                if let Ok(Some(update)) = received {
+                    state.live(update)
+                } else if received.is_err() || socket.is_none() {
                     socket = None;
                     "  Live sessions disconnected · r reconnect".clone_into(&mut state.notice);
+                    true
+                } else {
+                    false
                 }
             }
-            result = covers.ready(client, fonts) => result?,
+            changed = covers.ready() => {
+                if changed && cover_deadline.is_none() {
+                    cover_deadline = Instant::now().checked_add(Duration::from_millis(12));
+                }
+                false
+            }
+            () = cover_frame(cover_deadline) => true,
+        };
+        let loaded = covers.drain();
+        if repaint {
+            cover_deadline = None;
+            view.layout = Layout::new(view.screen, !state.filtered_sessions.is_empty());
+            frame = state.draw(client, terminal, fonts, covers, view)?;
+        } else {
+            if loaded && cover_deadline.is_none() {
+                cover_deadline = Instant::now().checked_add(Duration::from_millis(12));
+            }
+            state.with_shelf(|shelf| covers.prioritize(client, &shelf.cover_ids(view.layout)));
         }
     }
 }
