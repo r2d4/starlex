@@ -809,59 +809,70 @@ impl Painter<'_> {
         self.text(author_rect, author, size * 0.72, GOLD, Lettering::Centered);
     }
 
-    pub(crate) fn match_text(&mut self, rect: Rect, (before, matched, after): (&str, &str, &str)) {
-        let Some((regular, bold)) = self.fonts.fallback(0).zip(self.fonts.fallback(2)) else {
+    pub(crate) fn wrapped_match_text(
+        &mut self,
+        rect: Rect,
+        (before, matched, after): (&str, &str, &str),
+        size: f32,
+        max_lines: u32,
+    ) {
+        let Some(font) = self.fonts.fallback(0) else {
             return;
         };
-        let size = 30.0;
+        let line_height = (size * 1.26).floor().to_u32().unwrap_or(1);
+        let glyph_height = size.ceil().to_u32().unwrap_or(1);
+        if rect.h < glyph_height {
+            return;
+        }
+        let lines = max_lines.min(
+            rect.h
+                .saturating_sub(glyph_height)
+                .div_euclid(line_height.max(1))
+                .saturating_add(1),
+        );
         let width = pixels(rect.w);
-        let match_width = advance(bold, matched, size, 0.0);
-        let padding = 10.0;
-        let context = (width - match_width - padding).clamp(0.0, width.min(220.0));
-        let prefix = tail_context(regular, before, size, context);
-        let x = pixels(rect.x);
-        let y = pixels(rect.y);
-        let start = x + advance(regular, &prefix, size, 0.0);
-        let budget = (x + width - start - padding).max(0.0);
-        let fitted = text_lines(bold, matched, size, budget, Lettering::Bold);
-        let Some(&(ref term, span)) = fitted.first() else {
-            self.text(rect, matched, size, ACCENT, Lettering::Bold);
-            return;
-        };
-        let pill = Rect::new(
-            start.to_u32().unwrap_or_default(),
-            rect.y,
-            (span + padding).ceil().to_u32().unwrap_or_default(),
-            rect.h,
-        );
-        rounded(&mut self.frame.canvas, pill, 7, Rgba([247, 220, 156, 255]));
-        letter(
-            &mut self.frame.canvas,
-            regular,
-            &prefix,
-            size,
-            (x, y),
-            (0.0, INK),
-        );
-        letter(
-            &mut self.frame.canvas,
-            bold,
-            term,
-            size,
-            (start + 5.0, y),
-            (0.0, ACCENT),
-        );
-        let following = start + span + padding;
-        for (suffix, _) in text_lines(regular, after, size, x + width - following, Lettering::Body)
-        {
-            letter(
-                &mut self.frame.canvas,
-                regular,
-                &suffix,
+        let prefix_budget = width * pixels(lines.saturating_sub(2));
+        let prefix = fit_match_prefix(font, before, size, prefix_budget);
+        let passage = format!("{prefix}{matched}{after}");
+        let highlight = prefix.len()..prefix.len().saturating_add(matched.len());
+        let mut start = 0_usize;
+        for line in 0..lines {
+            let tail = passage.get(start..).unwrap_or_default();
+            let remaining = tail.trim_start();
+            if remaining.is_empty() {
+                break;
+            }
+            start = start.saturating_add(tail.len().saturating_sub(remaining.len()));
+            let (text, overflow) = passage_line(
+                font,
+                remaining,
                 size,
-                (following, y),
-                (0.0, INK),
+                width,
+                line.saturating_add(1) == lines,
             );
+            if text.is_empty() && !overflow {
+                break;
+            }
+            let end = start.saturating_add(text.len());
+            let span = highlight.start.clamp(start, end).saturating_sub(start)
+                ..highlight.end.clamp(start, end).saturating_sub(start);
+            let origin = (
+                rect.x,
+                rect.y.saturating_add(line.saturating_mul(line_height)),
+            );
+            let x = paint_match_line(&mut self.frame.canvas, font, text, span, size, origin);
+            if overflow {
+                letter(
+                    &mut self.frame.canvas,
+                    font,
+                    "…",
+                    size,
+                    (x, pixels(origin.1)),
+                    (0.0, INK),
+                );
+                break;
+            }
+            start = end;
         }
     }
 
@@ -951,30 +962,98 @@ fn advance(font: &Font, text: &str, size: f32, tracking: f32) -> f32 {
         .sum()
 }
 
-fn tail_context(font: &Font, text: &str, size: f32, width: f32) -> String {
-    if advance(font, text, size, 0.0) <= width {
-        return text.to_owned();
+fn fit_match_prefix(font: &Font, before: &str, size: f32, width: f32) -> String {
+    if advance(font, before, size, 0.0) <= width {
+        return before.to_owned();
     }
     let mut used = advance(font, "…", size, 0.0);
-    if used > width {
-        return String::new();
-    }
-    let mut start = text.len();
-    for (offset, cluster) in text.grapheme_indices(true).rev() {
+    let mut start = before.len();
+    for (index, cluster) in before.grapheme_indices(true).rev() {
         used += advance(font, cluster, size, 0.0);
         if used > width {
             break;
         }
-        start = offset;
+        start = index;
     }
-    let tail = text.get(start..).unwrap_or_default();
-    let context = tail
-        .split_once(char::is_whitespace)
-        .map_or(
-            tail,
-            |(_, rest)| if rest.trim().is_empty() { tail } else { rest },
-        );
+    let tail = before.get(start..).unwrap_or_default();
+    let boundary = before.get(..start).is_some_and(|head| head.ends_with(' '));
+    let context = if boundary {
+        tail
+    } else {
+        tail.split_once(' ').map_or("", |(_, rest)| rest)
+    };
     format!("…{context}")
+}
+
+fn passage_line<'a>(
+    font: &Font,
+    text: &'a str,
+    size: f32,
+    width: f32,
+    final_line: bool,
+) -> (&'a str, bool) {
+    let measure = |part| advance(font, part, size, 0.0);
+    if measure(text) <= width {
+        return (text, false);
+    }
+    let ellipsis = measure("…");
+    if final_line && ellipsis > width {
+        return ("", false);
+    }
+    let budget = if final_line { width - ellipsis } else { width };
+    let mut used = 0.0;
+    let mut end = 0_usize;
+    let mut boundary = None;
+    for (index, cluster) in text.grapheme_indices(true) {
+        if cluster == " " && index > 0 {
+            boundary = Some(index);
+        }
+        let next = used + measure(cluster);
+        if next > budget {
+            break;
+        }
+        used = next;
+        end = index.saturating_add(cluster.len());
+    }
+    let cut = boundary.unwrap_or(end);
+    (text.get(..cut).unwrap_or_default().trim_end(), final_line)
+}
+
+fn paint_match_line(
+    canvas: &mut RgbaImage,
+    font: &Font,
+    text: &str,
+    span: std::ops::Range<usize>,
+    size: f32,
+    (left, top): (u32, u32),
+) -> f32 {
+    let before = text.get(..span.start).unwrap_or_default();
+    let matched = text.get(span.clone()).unwrap_or_default();
+    let after = text.get(span.end..).unwrap_or_default();
+    let x = pixels(left);
+    let y = pixels(top);
+    let start = x + advance(font, before, size, 0.0);
+    let width = advance(font, matched, size, 0.0);
+    if !matched.is_empty() {
+        let pill = Rect::new(
+            start.to_u32().unwrap_or(left).saturating_sub(2),
+            top,
+            width.ceil().to_u32().unwrap_or_default().saturating_add(4),
+            (size * 1.15).ceil().to_u32().unwrap_or_default(),
+        );
+        rounded(canvas, pill, 7, Rgba([247, 220, 156, 255]));
+    }
+    let following = start + width;
+    for (part, offset, color) in [
+        (before, x, INK),
+        (matched, start, ACCENT),
+        (after, following, INK),
+    ] {
+        if !part.is_empty() {
+            letter(canvas, font, part, size, (offset, y), (0.0, color));
+        }
+    }
+    following + advance(font, after, size, 0.0)
 }
 
 fn text_lines(

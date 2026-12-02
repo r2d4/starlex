@@ -2,7 +2,7 @@ use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use starlex_api::{
-    epub::{BookDocument, SearchHit, search_book},
+    epub::{Block, BookDocument, SearchHit, search_book},
     wire::WordId,
 };
 
@@ -79,9 +79,7 @@ impl Search {
         let words = self
             .query
             .trim()
-            .split(|character: char| {
-                character.is_whitespace() && !matches!(character, '\u{00a0}' | '\u{202f}')
-            })
+            .split(word_separator)
             .filter(|part| !part.is_empty())
             .count();
         let extra = i64::try_from(words.saturating_sub(1)).unwrap_or(i64::MAX);
@@ -116,20 +114,26 @@ impl Search {
     ) {
         self.rows.clear();
         let geometry = screen.geometry();
-        let width = geometry.width.saturating_mul(76).div_euclid(100).min(1280);
-        let stride = 94_u32;
-        self.capacity = usize::try_from(
-            geometry
-                .height
-                .saturating_sub(146)
-                .div_euclid(stride)
-                .clamp(1, 6),
-        )
-        .unwrap_or(6);
+        let width = geometry.width.saturating_mul(84).div_euclid(100).min(1480);
+        let limit = geometry.height.saturating_mul(76).div_euclid(100);
+        let (stride, size, lines) = if limit >= 650 {
+            (188_u32, 29.0, 4)
+        } else if limit >= 395 {
+            (152, 28.0, 3)
+        } else {
+            (130, 23.0, 3)
+        };
+        self.capacity =
+            usize::try_from(limit.saturating_sub(106).div_euclid(stride).max(1)).unwrap_or(1);
         let count = self.capacity.min(self.hits.len());
-        let height = stride
-            .saturating_mul(u32::try_from(count.max(1)).unwrap_or(6))
-            .saturating_add(104);
+        let height = if count == 0 {
+            192
+        } else {
+            stride
+                .saturating_mul(u32::try_from(count).unwrap_or(1))
+                .saturating_add(106)
+        }
+        .min(limit);
         let card = Rect::new(
             geometry.width.saturating_sub(width).div_euclid(2),
             geometry.height.saturating_sub(height.saturating_add(38)),
@@ -155,6 +159,7 @@ impl Search {
             self.paint_message(painter, results);
         }
         let needle = self.query.trim().replace('\u{00ad}', "").to_lowercase();
+        let mut previous_selected = true;
         for (slot, (index, hit)) in self
             .hits
             .iter()
@@ -163,15 +168,45 @@ impl Search {
             .take(count)
             .enumerate()
         {
+            let y = results
+                .y
+                .saturating_add(stride.saturating_mul(u32::try_from(slot).unwrap_or_default()));
             let row = Rect {
-                y: results
-                    .y
-                    .saturating_add(stride.saturating_mul(u32::try_from(slot).unwrap_or_default())),
-                h: stride.saturating_sub(4),
+                y,
+                h: stride.min(
+                    card.y
+                        .saturating_add(height)
+                        .saturating_sub(14)
+                        .saturating_sub(y),
+                ),
                 ..results
             };
             let page = page_for(pages, hit.start).saturating_add(1);
-            paint_row(painter, row, hit, &needle, book, page, index == self.index);
+            let selected = index == self.index;
+            if !previous_selected && !selected {
+                painter.panel(
+                    Rect {
+                        h: 1,
+                        x: row.x.saturating_add(12),
+                        w: row.w.saturating_sub(24),
+                        ..row
+                    },
+                    0,
+                    0,
+                    BORDER,
+                    BORDER,
+                );
+            }
+            paint_row(painter, row, hit, book, page, selected);
+            let passage = passage(book, hit, &needle);
+            let text = row.inset(11);
+            let snippet = Rect {
+                y: text.y.saturating_add(28),
+                h: text.h.saturating_sub(28),
+                ..text
+            };
+            painter.wrapped_match_text(snippet, (&passage.0, &passage.1, &passage.2), size, lines);
+            previous_selected = selected;
             self.rows.push((row, index));
         }
     }
@@ -368,7 +403,6 @@ fn paint_row(
     painter: &mut Painter<'_>,
     row: Rect,
     hit: &SearchHit,
-    needle: &str,
     book: &BookDocument,
     page: usize,
     selected: bool,
@@ -376,7 +410,10 @@ fn paint_row(
     if selected {
         painter.panel(row, 12, 2, ACCENT, CARD);
     }
-    let text = row.inset(13);
+    let text = Rect {
+        h: 28.min(row.h.saturating_sub(11)),
+        ..row.inset(11)
+    };
     let fallback;
     let title = if let Some(title) = chapter_title(book, hit.start) {
         title
@@ -407,34 +444,121 @@ fn paint_row(
         ACCENT,
         Lettering::Right,
     );
-    let snippet = Rect {
-        y: text.y.saturating_add(30),
-        h: 36,
-        ..text
-    };
-    if let Some(parts) = excerpt(&hit.text, needle) {
-        painter.match_text(snippet, parts);
-    } else {
-        painter.text(snippet, &hit.text, 30.0, INK, Lettering::Body);
+}
+
+fn text_block(block: &Block) -> Option<String> {
+    match *block {
+        Block::Heading { .. } | Block::Paragraph { .. } | Block::Blockquote { .. } => {
+            let text = block.text().replace('\u{00ad}', "");
+            (!text.trim().is_empty()).then_some(text)
+        }
+        Block::Image { .. } | Block::Rule => None,
     }
 }
 
-fn excerpt<'a>(text: &'a str, needle: &str) -> Option<(&'a str, &'a str, &'a str)> {
+fn book_passage(book: &BookDocument, id: WordId, needle: &str) -> Option<(String, String, String)> {
+    let chapter = usize::try_from(id.chapter).ok()?;
+    let blocks = &book.chapters.get(chapter)?.blocks;
+    let block = usize::try_from(id.block).ok()?;
+    let text = text_block(blocks.get(block)?)?;
+    let (before, matched, after) = excerpt(&text, needle, usize::try_from(id.word).ok()?)?;
+    let mut left = normalize(before);
+    let mut right = normalize(after);
+    if text.chars().count() < 240 {
+        if let Some(previous) = blocks.get(..block)?.iter().rev().find_map(text_block) {
+            left = normalize(&format!("{previous} {before}"));
+        }
+        if let Some(next) = blocks
+            .get(block.saturating_add(1)..)?
+            .iter()
+            .find_map(text_block)
+        {
+            right = normalize(&format!("{after} {next}"));
+        }
+    }
+    Some((left, normalize(matched), right))
+}
+
+fn normalize(text: &str) -> String {
+    let mut normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.starts_with(char::is_whitespace) {
+        normalized.insert(0, ' ');
+    }
+    if text.ends_with(char::is_whitespace) && !normalized.ends_with(' ') {
+        normalized.push(' ');
+    }
+    normalized
+}
+
+fn passage(book: &BookDocument, hit: &SearchHit, needle: &str) -> (String, String, String) {
+    let (before, matched, after) = book_passage(book, hit.start, needle).unwrap_or_else(|| {
+        excerpt(&hit.text, needle, 0).map_or_else(
+            || (String::new(), String::new(), normalize(&hit.text)),
+            |(left, term, right)| (normalize(left), normalize(term), normalize(right)),
+        )
+    });
+    let reversed: String = before.chars().rev().collect();
+    let prefix = context(&reversed, 132).chars().rev().collect();
+    (prefix, matched, context(&after, 320))
+}
+
+fn context(text: &str, limit: usize) -> String {
+    let Some((cut, _)) = text.char_indices().nth(limit) else {
+        return text.to_owned();
+    };
+    let prefix = text.get(..cut).unwrap_or_default();
+    let boundary = prefix.rfind(' ').filter(|&index| index > 0);
+    let fitting = boundary
+        .and_then(|index| prefix.get(..index))
+        .unwrap_or(prefix);
+    format!("{fitting}…")
+}
+
+fn excerpt<'a>(text: &'a str, needle: &str, word: usize) -> Option<(&'a str, &'a str, &'a str)> {
     let lower = text.to_lowercase();
-    let start = lower.find(needle)?;
+    let target = word_start(text, word);
+    let offset = target.and_then(|index| {
+        let prefix = text.get(..index)?;
+        let tail = text.get(index..)?;
+        let start = prefix
+            .chars()
+            .flat_map(char::to_lowercase)
+            .map(char::len_utf8)
+            .sum::<usize>();
+        let first = tail.split(word_separator).next()?;
+        let relative = lower.get(start..)?.find(needle)?;
+        (relative < first.to_lowercase().len()).then_some(start.saturating_add(relative))
+    });
+    let start = offset.or_else(|| lower.find(needle))?;
     let end = start.saturating_add(needle.len());
-    let mut offset = 0_usize;
+    let mut bytes = 0_usize;
     let mut left = None;
     for (index, character) in text.char_indices() {
-        offset = offset.saturating_add(character.to_lowercase().map(char::len_utf8).sum());
-        if offset > start && left.is_none() {
+        bytes = bytes.saturating_add(character.to_lowercase().map(char::len_utf8).sum());
+        if bytes > start && left.is_none() {
             left = Some(index);
         }
-        if offset >= end {
+        if bytes >= end {
             let from = left?;
             let to = index.saturating_add(character.len_utf8());
             return Some((text.get(..from)?, text.get(from..to)?, text.get(to..)?));
         }
     }
     None
+}
+
+const fn word_separator(character: char) -> bool {
+    character.is_whitespace() && !matches!(character, '\u{00a0}' | '\u{202f}')
+}
+
+fn word_start(text: &str, word: usize) -> Option<usize> {
+    let mut in_word = false;
+    text.char_indices()
+        .filter_map(|(index, character)| {
+            let inside = !word_separator(character);
+            let start = inside && !in_word;
+            in_word = inside;
+            start.then_some(index)
+        })
+        .nth(word)
 }
