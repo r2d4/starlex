@@ -4,17 +4,13 @@ Starlex is a Retina EPUB reader for terminals that support Kitty Graphics and a 
 
 ## Install
 
-With Homebrew:
-
-```sh
-brew install r2d4/tap/starlex
-```
-
 With Cargo:
 
 ```sh
 cargo install starlex
 ```
+
+Download pre-built binaries from [GitHub Releases](https://github.com/r2d4/starlex/releases).
 
 ## Quickstart
 
